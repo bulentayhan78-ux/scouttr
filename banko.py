@@ -17,6 +17,23 @@ TRIVIAL = {
     "8.5 Korner Alt", "9.5 Korner Alt", "10.5 Korner Alt", "11.5 Korner Alt",
 }
 
+# ---------------------------------------------------------------- ÜST ONLY
+# Kullanici karari: ALT bahis onerilmez. Yalnizca UST yonlu secimler.
+# "KG Yok" ve "Alt" iceren tum etiketler elenir.
+def _ust_mu(label):
+    """Etiket bir UST (over) secimi mi?"""
+    if "Alt" in label:
+        return False
+    if "Yok" in label:
+        return False
+    if "Üst" in label:
+        return True
+    if "KG Var" in label:
+        return True
+    if label in ("Ev Sahibi Kazanır (1)", "Deplasman Kazanır (2)"):
+        return True          # 1X2 tarafi — alt/ust degil, serbest
+    return False
+
 
 def _p(m):
     """Market model olasılığı (0-1)."""
@@ -28,8 +45,8 @@ def _edge(m):
     return (e or 0) / 100.0
 
 
-def _adaylar(a, tur="mac"):
-    """Bir maçın banko adaylarını çıkarır. tur: 'mac' | 'korner'"""
+def _adaylar(a, tur="mac", ust_only=True):
+    """Bir maçın banko adaylarını çıkarır. tur: 'mac' | 'korner' | 'gol' | 'kart'"""
     out = []
     for m in a.get("markets") or []:
         lbl = m.get("label", "")
@@ -37,6 +54,13 @@ def _adaylar(a, tur="mac"):
         if tur == "korner" and not korner:
             continue
         if tur == "mac" and korner:
+            continue
+        if tur == "gol" and not (korner == False and ("Üst" in lbl or "KG" in lbl or "Kazanır" in lbl)):
+            continue
+        if tur == "kart":
+            continue          # kart markets yok — ayri hesap
+        # --- ALT BAHIS YASAK ---
+        if ust_only and not _ust_mu(lbl):
             continue
         if lbl in TRIVIAL:
             continue
@@ -62,10 +86,10 @@ def _adaylar(a, tur="mac"):
     return out
 
 
-def _tum_adaylar(analyses, tur="mac"):
+def _tum_adaylar(analyses, tur="mac", ust_only=True):
     out = []
     for a in analyses or []:
-        out.extend(_adaylar(a, tur=tur))
+        out.extend(_adaylar(a, tur=tur, ust_only=ust_only))
     return out
 
 
@@ -167,3 +191,101 @@ if __name__ == "__main__":
     print("\nKORNER BANKO:", kb["mac"], "|", kb["secim"], f"%{kb['olasilik']}")
     for y in pk["korner"]["yedekler"]:
         print("   yedek :", y["mac"], "|", y["secim"], f"%{y['olasilik']}")
+
+# ================================================================ ÜST ONLY SETLER
+def en_guvenilir(analyses, n=3):
+    """
+    Yukarıdaki "En Güvenilir" butonu — tüm marketlerden en yüksek
+    kalibre olasılıklı n maç. Sadece ÜST yönlü.
+    """
+    aday = _tum_adaylar(analyses, tur="mac", ust_only=True)
+    aday.sort(key=lambda x: -x["puan"])
+    essiz = _essiz(aday, n)
+    return dict(liste=essiz, not_="Yalnızca üst yönlü seçimler. Her maçtan tek seçim.")
+
+
+def gol_analizi(analyses, n=3):
+    """
+    ⚽ GOL butonu — yalnızca GOL ÜST hatları (2.5 Üst / 3.5 Üst / KG Var).
+    Alt bahis yok; sadece üst.
+    """
+    GOL_ETIKET = {"2.5 Üst", "3.5 Üst", "4.5 Üst", "KG Var"}
+    aday = []
+    for a in analyses or []:
+        for m in a.get("markets") or []:
+            lbl = m.get("label", "")
+            if lbl not in GOL_ETIKET:
+                continue
+            p = (m.get("model") or 0) / 100.0
+            if p < 0.45 or p > 0.95:
+                continue
+            e = (m.get("edge") or 0) / 100.0
+            aday.append(dict(
+                mac=f"{a['home']} - {a['away']}",
+                lig=a.get("league", ""), div=a.get("div", ""),
+                saat=a.get("time", ""), tarih=a.get("date", ""),
+                secim=lbl, olasilik=round(p * 100, 1),
+                oran=m.get("fair"), market_oran=m.get("odds"),
+                edge=(round(e * 100, 1) if m.get("edge") is not None else None),
+                puan=round((p - 0.45 * max(0.0, -e)) * 100, 2),
+                mac_id=a.get("home", "") + "|" + a.get("away", ""),
+                beklenen_gol=a.get("lambdas"),
+            ))
+    aday.sort(key=lambda x: -x["puan"])
+    return dict(liste=_essiz(aday, n), not_="Yalnızca gol ÜST hatları (2.5 / 3.5 / 4.5 Üst, KG Var).")
+
+
+def korner_analizi(analyses, n=3):
+    """🚩 KORNER butonu — yalnızca korner ÜST hatları."""
+    aday = _tum_adaylar(analyses, tur="korner", ust_only=True)
+    aday.sort(key=lambda x: -x["puan"])
+    return dict(liste=_essiz(aday, n),
+                not_="Yalnızca korner ÜST hatları. Korner tahminleri gürültülüdür — küçük birim.")
+
+
+def kart_analizi(analyses, n=3):
+    """
+    🟨 SARI KART butonu — kart ÜST hatları.
+    engine kart markets listesine 3.5/4.5 hatları olarak ekleniyor;
+    burada 'kart' alanindan dogrudan hesapliyoruz.
+    """
+    aday = []
+    for a in analyses or []:
+        kart = a.get("cards") or {}
+        lines = kart.get("lines") or {}
+        exp = kart.get("expected")
+        if not lines:
+            continue
+        for ln, v in lines.items():
+            over = (v or {}).get("over")
+            if over is None:
+                continue
+            p = over / 100.0
+            if p < 0.45 or p > 0.95:
+                continue
+            aday.append(dict(
+                mac=f"{a['home']} - {a['away']}",
+                lig=a.get("league", ""), div=a.get("div", ""),
+                saat=a.get("time", ""), tarih=a.get("date", ""),
+                secim=f"{ln} Kart Üst",
+                olasilik=round(p * 100, 1),
+                oran=round(1 / p, 2) if p > 0.02 else None,
+                market_oran=None, edge=None,
+                puan=round(p * 100, 2),
+                mac_id=a.get("home", "") + "|" + a.get("away", ""),
+                beklenen_kart=exp,
+            ))
+    aday.sort(key=lambda x: -x["puan"])
+    return dict(liste=_essiz(aday, n),
+                not_="Yalnızca sarı kart ÜST hatları. Kart sayısı hakeme çok bağlıdır.")
+
+
+def hizli_paket(analyses, n=3):
+    """Dört butonun tamamı — /api/hizli için."""
+    return dict(
+        guvenilir=en_guvenilir(analyses, n),
+        gol=gol_analizi(analyses, n),
+        korner=korner_analizi(analyses, n),
+        kart=kart_analizi(analyses, n),
+        mac_sayisi=len(analyses or []),
+    )
