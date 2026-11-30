@@ -110,6 +110,82 @@ def load_season_row(div, season):
         return []
 
 
+
+# ---------------------------------------------------------------- saat / durum
+#  ONEMLI: football-data fikstur saatleri UTC'dir. Kullaniciya her zaman
+#  Turkiye Saati (UTC+3) gosterilir. Mac listesi yalnizca HENUZ BASLAMAMIS
+#  maclardan olusur.
+TZ_OFFSET = 3          # Turkiye UTC+3 (yil boyu sabit, DST yok)
+
+
+def _parse_dt(date_dmy, time_hm):
+    """'30/11/2026' + '18:00' (UTC) -> naive datetime (UTC)."""
+    import datetime as _dt
+    try:
+        d, m, yy = [int(x) for x in str(date_dmy).strip().replace("-", "/").split("/")]
+        hh, mi = [int(x) for x in str(time_hm or "00:00").strip().split(":")[:2]]
+        return _dt.datetime(yy, m, d, hh, mi)
+    except Exception:
+        return None
+
+
+def to_tr(date_dmy, time_hm):
+    """UTC -> Turkiye Saati (UTC+3). (tarih, saat) dondurur."""
+    import datetime as _dt
+    dt = _parse_dt(date_dmy, time_hm)
+    if not dt:
+        return date_dmy, time_hm
+    tr = dt + _dt.timedelta(hours=TZ_OFFSET)
+    return f"{tr.day:02d}/{tr.month:02d}/{tr.year}", f"{tr.hour:02d}:{tr.minute:02d}"
+
+
+def mac_durumu(date_dmy, time_hm, now=None):
+    """
+    Mac basladi mi?
+      'ns'   = henuz baslamadi      (guivenli, onerilebilir)
+      'live' = oynaniyor            (0-115 dk)
+      'ft'   = bitmis                (115 dk sonrasi)
+    Referans: mac saati UTC + 0 dk. Varsayilan mac suresi 115 dk
+    (45+15+45+10 uzatma payi).
+    """
+    import datetime as _dt
+    dt = _parse_dt(date_dmy, time_hm)
+    if not dt:
+        return "ns"
+    now = now or _dt.datetime.utcnow()
+    fark = (now - dt).total_seconds() / 60.0     # dakika
+    if fark < 0:
+        return "ns"
+    if fark <= 115:
+        return "live"
+    return "ft"
+
+
+def tr_simdi(now=None):
+    """Su anki Turkiye saati (metin)."""
+    import datetime as _dt
+    now = now or _dt.datetime.utcnow()
+    tr = now + _dt.timedelta(hours=TZ_OFFSET)
+    return tr.strftime("%d/%m/%Y %H:%M")
+
+
+def sadece_baslamamis(fixtures, now=None):
+    """Yalnizca NOT STARTED maclari dondurur + TSİ saatlerini ekler."""
+    out = []
+    for f in fixtures or []:
+        durum = mac_durumu(f.get("date"), f.get("time"), now=now)
+        tr_d, tr_t = to_tr(f.get("date"), f.get("time"))
+        g = dict(f)
+        g["utc_date"], g["utc_time"] = f.get("date"), f.get("time")
+        g["date"], g["time"] = tr_d, tr_t      # TSİ
+        g["tsi"] = f"{tr_d} {tr_t}"
+        g["durum"] = durum
+        g["basladi"] = (durum != "ns")
+        if durum == "ns":
+            out.append(g)
+    return out
+
+
 def load_fixtures(force=False):
     path = os.path.join(CACHE, "fixtures.csv")
     if force and os.path.exists(path):
