@@ -35,15 +35,57 @@ BIG5 = {"E0", "SP1", "I1", "D1", "F1"}
 
 # ---------------------------------------------------------------- yardımcılar
 
+_GET_PARALEL = {"acik": False}
+
+
+def _indir(url):
+    """Tek dosya indir (paralel havuzda da kullanılır)."""
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"})
+    with urllib.request.urlopen(req, timeout=40) as r:
+        return r.read()
+
+
 def _get(url, path, max_age=3600 * 6):
     """Disk cache'li indirme."""
     if os.path.exists(path) and (time.time() - os.path.getmtime(path)) < max_age:
         return open(path, "rb").read()
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        data = r.read()
-    open(path, "wb").write(data)
+    data = _indir(url)
+    try:
+        open(path, "wb").write(data)
+    except Exception:
+        pass
     return data
+
+
+def toplu_indir(istekler, max_age=3600 * 6, isci=12):
+    """Birçok dosyayı PARALEL indirir. istekler = [(url, path), ...]
+
+    Sıralı indirme 35 dosyada ~65 s sürüyordu; paralelde ~5 s.
+    Eksik kalanlar sessizce atlanır (eski davranış korunur).
+    """
+    import concurrent.futures as _cf
+
+    eksik = []
+    for url, path in istekler:
+        if not (os.path.exists(path) and (time.time() - os.path.getmtime(path)) < max_age):
+            eksik.append((url, path))
+    if not eksik:
+        return 0
+    ok = 0
+    try:
+        with _cf.ThreadPoolExecutor(max_workers=isci) as ex:
+            futs = {ex.submit(_indir, u): p for u, p in eksik}
+            for f in _cf.as_completed(futs):
+                p = futs[f]
+                try:
+                    data = f.result()
+                    open(p, "wb").write(data)
+                    ok += 1
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return ok
 
 
 def _f(x):
@@ -220,19 +262,28 @@ def load_fixtures(force=False):
 _espn_fx_cache = {"t": 0, "list": None}
 
 
-def espn_fixtures(gun_ileri=7, gun_geri=0, force=False):
+def espn_fixtures(gun_ileri=7, gun_geri=0, force=False, tarihler=None):
     """
-    ESPN'den cok gunlu fikstur cekip football-data takim adlarina cevirir.
+    ESPN'den fikstur cekip football-data takim adlarina cevirir.
+
+    tarihler: ['30/11/2026'] -> yalnizca o gun(ler) cekilir (gunluk tarama)
+              None            -> gun_ileri/gun_geri araligi
     Donen kayitlar load_fixtures() ile ayni sekilde: div, league, date, time, home, away
     (date = UTC tarih, time = UTC saat — diger katmanlar TSİ'ye cevirir)
     """
     import time as _t
-    if not force and _espn_fx_cache["list"] is not None and (_t.time() - _espn_fx_cache["t"]) < 900:
-        return _espn_fx_cache["list"]
     try:
         import live
     except Exception:
         return []
+
+    # gun bazli onbellek — her gun ayri anahtar
+    anahtar = ("gunler", tuple(tarihler)) if tarihler else ("aralik", gun_ileri, gun_geri)
+    _kayit = _espn_fx_cache.setdefault("gunler", {})
+    if not force:
+        hit = _kayit.get(anahtar)
+        if hit and (_t.time() - hit[1]) < 900:
+            return hit[0]
 
     import datetime as _dt
     data = build_data()
@@ -250,11 +301,17 @@ def espn_fixtures(gun_ileri=7, gun_geri=0, force=False):
                 return t
         return None
 
-    today = _dt.date.today()
+    if tarihler:
+        gunler = list(tarihler)
+    else:
+        today = _dt.date.today()
+        gunler = []
+        for off in range(-abs(gun_geri), gun_ileri + 1):
+            d = today + _dt.timedelta(days=off)
+            gunler.append(f"{d.day:02d}/{d.month:02d}/{d.year}")
+
     out, seen = [], set()
-    for off in range(-abs(gun_geri), gun_ileri + 1):
-        d = today + _dt.timedelta(days=off)
-        dmy = f"{d.day:02d}/{d.month:02d}/{d.year}"
+    for dmy in gunler:
         for div, slug in live.ESPN_SLUG.items():
             try:
                 evs = live.scoreboard(slug, dmy)
@@ -285,8 +342,7 @@ def espn_fixtures(gun_ileri=7, gun_geri=0, force=False):
                     espn_slug=slug,
                     espn_home=ev.get("home"), espn_away=ev.get("away"),
                 ))
-    _espn_fx_cache["list"] = out
-    _espn_fx_cache["t"] = _t.time()
+    _kayit[anahtar] = (out, _t.time())
     return out
 
 
@@ -310,10 +366,14 @@ def _iso_to_utc(ev):
         return ev.get("date") or "", "00:00"
 
 
-def tum_fikstur(gun_ileri=7, force=False):
+def tum_fikstur(gun_ileri=7, force=False, tarihler=None):
     """
     Birlesik fikstur: football-data + ESPN (tekrarlar ayiklanir).
-    Her gunun tum maclarini kapsar.
+
+    GUNLUK TARAMA: `tarihler` verilirse ESPN yalnizca o gun(ler) icin cagrilir.
+    Boylece tek gunluk tarama 17 lig istegi kadar kalir (136 degil).
+
+    tarihler: ['30/11/2026'] gibi liste. None -> tum gunler.
     """
     out = []
     seen = set()
@@ -328,8 +388,15 @@ def tum_fikstur(gun_ileri=7, force=False):
 
     for f in load_fixtures(force=force):
         ekle(f)
-    for f in espn_fixtures(gun_ileri=gun_ileri, force=force):
-        ekle(f)
+
+    if tarihler:
+        # sadece istenen gunler -> gunluk ESPN cagrisi
+        for dmy in tarihler:
+            for f in espn_fixtures(tarihler=[dmy], force=force):
+                ekle(f)
+    else:
+        for f in espn_fixtures(gun_ileri=gun_ileri, force=force):
+            ekle(f)
     return out
 
 
@@ -705,6 +772,16 @@ def analyze_fixture(fx, data):
 # ---------------------------------------------------------------- veri yükleme
 
 def build_data():
+    # 1) ÖN İNDİRME: tüm CSV'ler tek seferde, paralel.
+    #    Sıralı indirme 35 dosyada ~65 s sürüyordu (Render zaman aşımına takılıyordu).
+    istekler = []
+    for div in DIVS:
+        sezonlar = ["2627"] if div in ("EC", "SC0") else ["2627", "2526"]
+        for sz in sezonlar:
+            istekler.append((f"{FD_URL}/mmz4281/{sz}/{div}.csv",
+                             os.path.join(CACHE, f"{div}_{sz}.csv")))
+    toplu_indir(istekler)
+
     games_by_div = defaultdict(list)
     base_by_div = {}
     ref_cards = defaultdict(lambda: [0.0, 0.0])

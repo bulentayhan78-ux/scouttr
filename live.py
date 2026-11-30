@@ -188,6 +188,7 @@ def scoreboard(slug, date_dmy=None):
                 clock=st.get("displayClock", ""),
                 desc=(st.get("type") or {}).get("description", ""),
                 date=(e.get("date") or "")[:10],
+                _raw_date=e.get("date") or "",
                 venue=(c.get("venue") or {}).get("fullName", ""),
             ))
         return out
