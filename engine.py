@@ -1,0 +1,667 @@
+"""
+ScoutTR — Futbol Analiz Motoru
+Veri kaynakları (ücretsiz, key gerektirmez):
+  - football-data.co.uk : fikstür + sonuçlar + xG/korner/kart/hakem/oran (CSV)
+  - Google News RSS     : "neler konuşuluyor" haber akışı
+
+Model: Poisson (Dixon-Coles düzeltmeli) gol modeli + korner/kart Poisson + piyasa değeri (edge) hesabı.
+Tüm çıktılar OLASILIK bazlıdır; kesinlik iddiası yoktur.
+"""
+import csv, io, math, os, time, json, unicodedata, urllib.request, urllib.parse, re
+import xml.etree.ElementTree as ET
+from collections import defaultdict, Counter
+
+try:
+    import squads
+except Exception:
+    squads = None
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+CACHE = os.path.join(BASE, "cache")
+os.makedirs(CACHE, exist_ok=True)
+
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
+FD_URL = "https://www.football-data.co.uk"
+
+DIVS = {
+    "E0": "Premier League", "E1": "Championship", "E2": "League One", "E3": "League Two",
+    "EC": "National League", "SP1": "La Liga", "SP2": "La Liga 2", "I1": "Serie A",
+    "I2": "Serie B", "D1": "Bundesliga", "D2": "2. Bundesliga", "F1": "Ligue 1",
+    "N1": "Eredivisie", "P1": "Primeira Liga", "T1": "Süper Lig", "B1": "Belçika Pro Lig",
+    "G1": "Yunanistan Süper Lig", "SC0": "İskoçya Premiership",
+}
+BIG5 = {"E0", "SP1", "I1", "D1", "F1"}
+
+# ---------------------------------------------------------------- yardımcılar
+
+def _get(url, path, max_age=3600 * 6):
+    """Disk cache'li indirme."""
+    if os.path.exists(path) and (time.time() - os.path.getmtime(path)) < max_age:
+        return open(path, "rb").read()
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        data = r.read()
+    open(path, "wb").write(data)
+    return data
+
+
+def _f(x):
+    try:
+        v = float(str(x).strip())
+        return v
+    except Exception:
+        return None
+
+
+def norm(s):
+    s = unicodedata.normalize("NFKD", str(s or "")).encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z0-9]", "", s.lower())
+
+
+def season_codes():
+    """İçinde bulunulan sezon + bir önceki. Temmuz'da otomatik döner."""
+    import datetime as _dt
+    now = _dt.date.today()
+    # futbol sezonu Temmuz'da başlar: 2026-11 → 2627, 2026-05 → 2526
+    start = now.year if now.month >= 7 else now.year - 1
+    cur = f"{start % 100:02d}{(start + 1) % 100:02d}"
+    prv = f"{(start - 1) % 100:02d}{start % 100:02d}"
+    return [cur, prv]
+
+
+def load_results(div, season, weight):
+    path = os.path.join(CACHE, f"{div}_{season}.csv")
+    try:
+        raw = _get(f"{FD_URL}/mmz4281/{season}/{div}.csv", path)
+    except Exception:
+        return []
+    out = []
+    try:
+        rows = list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig", "ignore"))))
+    except Exception:
+        return out
+    for r in rows:
+        fthg, ftag = _f(r.get("FTHG")), _f(r.get("FTAG"))
+        if fthg is None or ftag is None:
+            continue
+        hthg, htag = _f(r.get("HTHG")), _f(r.get("HTAG"))
+        out.append(dict(
+            div=div, date=(r.get("Date") or "").strip(),
+            home=(r.get("HomeTeam") or "").strip(), away=(r.get("AwayTeam") or "").strip(),
+            hg=fthg, ag=ftag, hthg=hthg, htag=htag, w=weight,
+            hxg=_f(r.get("HxG")), axg=_f(r.get("AxG")),
+            hs=_f(r.get("HS")), ash=_f(r.get("AS")),
+            hst=_f(r.get("HST")), ast=_f(r.get("AST")),
+            hc=_f(r.get("HC")), ac=_f(r.get("AC")),
+            hy=_f(r.get("HY")), ay=_f(r.get("AY")),
+            hr=_f(r.get("HR")), ar=_f(r.get("AR")),
+            ref=(r.get("Referee") or "").strip(),
+        ))
+    return out
+
+
+def load_season_row(div, season):
+    path = os.path.join(CACHE, f"{div}_{season}.csv")
+    try:
+        raw = _get(f"{FD_URL}/mmz4281/{season}/{div}.csv", path)
+        return list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig", "ignore"))))
+    except Exception:
+        return []
+
+
+def load_fixtures(force=False):
+    path = os.path.join(CACHE, "fixtures.csv")
+    if force and os.path.exists(path):
+        try:
+            os.remove(path)          # diski de tazele
+        except Exception:
+            pass
+    raw = _get(f"{FD_URL}/fixtures.csv", path, max_age=900)
+    rows = list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig", "ignore"))))
+    out = []
+    for r in rows:
+        if not r.get("HomeTeam"):
+            continue
+        out.append(dict(
+            div=(r.get("Div") or "").strip(), league=DIVS.get((r.get("Div") or "").strip(), r.get("Div")),
+            date=(r.get("Date") or "").strip(), time=(r.get("Time") or "").strip(),
+            home=(r.get("HomeTeam") or "").strip(), away=(r.get("AwayTeam") or "").strip(),
+            ref=(r.get("Referee") or "").strip(),
+            oh=_f(r.get("AvgH")) or _f(r.get("B365H")), od=_f(r.get("AvgD")) or _f(r.get("B365D")),
+            oa=_f(r.get("AvgA")) or _f(r.get("B365A")),
+            o_over=_f(r.get("Avg>2.5")) or _f(r.get("B365>2.5")),
+            o_under=_f(r.get("Avg<2.5")) or _f(r.get("B365<2.5")),
+        ))
+    return out
+
+
+# ---------------------------------------------------------------- istatistik
+
+def team_stats(games, name):
+    """Bir takımın ev/deplasman ayrık ağırlıklı istatistikleri."""
+    n = norm(name)
+    st = {"home": defaultdict(float), "away": defaultdict(float), "n": defaultdict(int)}
+    for g in games:
+        is_home = norm(g["home"]) == n
+        is_away = norm(g["away"]) == n
+        if not (is_home or is_away):
+            continue
+        gf = g["hg"] if is_home else g["ag"]
+        ga = g["ag"] if is_home else g["hg"]
+        side = "home" if is_home else "away"
+        w = g["w"]
+        st[side]["gf"] += gf * w
+        st[side]["ga"] += ga * w
+        st[side]["n"] += w
+        st["n"][side] += 1
+        st[side]["pts"] += (3 if gf > ga else 1 if gf == ga else 0) * w
+        st[side]["wins"] += (1 if gf > ga else 0) * w
+        st[side]["draws"] += (1 if gf == ga else 0) * w
+        st[side]["losses"] += (1 if gf < ga else 0) * w
+        st[side]["btts"] += (1 if gf > 0 and ga > 0 else 0) * w
+        st[side]["over25"] += (1 if gf + ga > 2.5 else 0) * w
+        st[side]["cs"] += (1 if ga == 0 else 0) * w
+        st[side]["fts"] += (1 if gf == 0 else 0) * w
+        for k, hk, ak in (("xg", "hxg", "axg"), ("shots", "hs", "ash"), ("sot", "hst", "ast"),
+                          ("corners", "hc", "ac"), ("yellows", "hy", "ay"), ("reds", "hr", "ar")):
+            hv, av = g[hk], g[ak]
+            if hv is None or av is None:
+                continue
+            st[side][k] += (hv if is_home else av) * w
+            st[side][k + "_ag"] += (av if is_home else hv) * w
+            st[side][k + "_n"] += w
+        if g["hthg"] is not None and g["htag"] is not None:
+            htf = g["hthg"] if is_home else g["htag"]
+            st[side]["ht_gf"] += htf * w
+            st[side]["ht_n"] += w
+    return st
+
+
+def per(st, side, key):
+    d = st[side]
+    if key in ("corners", "yellows", "reds", "xg", "shots", "sot"):
+        n = d.get(key + "_n", 0)
+        return (d[key] / n) if n else None
+    if key == "corners_ag":
+        n = d.get("corners_n", 0)
+        return (d["corners_ag"] / n) if n else None
+    n = d.get("n", 0)
+    return (d[key] / n) if n else None
+
+
+def league_baseline(games):
+    """Lig ortalamaları: ev sahibi/deplasman gol, korner, kart, xG, ilk yarı payı."""
+    acc = defaultdict(float)
+    cnt = 0
+    for g in games:
+        w = g["w"]
+        acc["hg"] += g["hg"] * w
+        acc["ag"] += g["ag"] * w
+        acc["tot"] += (g["hg"] + g["ag"]) * w
+        if g["hthg"] is not None and g["htag"] is not None:
+            acc["ht"] += (g["hthg"] + g["htag"]) * w
+            acc["ht_n"] += w
+        if g["hc"] is not None and g["ac"] is not None:
+            acc["hc"] += g["hc"] * w
+            acc["ac"] += g["ac"] * w
+            acc["cor_n"] += w
+        if g["hy"] is not None and g["ay"] is not None:
+            acc["hy"] += g["hy"] * w
+            acc["ay"] += g["ay"] * w
+            acc["card_n"] += w
+        if g["hxg"] is not None and g["axg"] is not None:
+            acc["hxg"] += g["hxg"] * w
+            acc["axg"] += g["axg"] * w
+            acc["xg_n"] += w
+        acc["btts"] += (1 if g["hg"] > 0 and g["ag"] > 0 else 0) * w
+        acc["over25"] += (1 if g["hg"] + g["ag"] > 2.5 else 0) * w
+        cnt += w
+    if not cnt:
+        return None
+    return dict(
+        n=cnt, hg=acc["hg"] / cnt, ag=acc["ag"] / cnt, tot=acc["tot"] / cnt,
+        ht_share=(acc["ht"] / acc["ht_n"] / (acc["tot"] / cnt)) if acc["ht_n"] and acc["tot"] else 0.45,
+        hc=(acc["hc"] / acc["cor_n"]) if acc["cor_n"] else 5.3,
+        ac=(acc["ac"] / acc["cor_n"]) if acc["cor_n"] else 4.6,
+        hy=(acc["hy"] / acc["card_n"]) if acc["card_n"] else 1.9,
+        ay=(acc["ay"] / acc["card_n"]) if acc["card_n"] else 2.1,
+        hxg=(acc["hxg"] / acc["xg_n"]) if acc["xg_n"] else 1.45,
+        axg=(acc["axg"] / acc["xg_n"]) if acc["xg_n"] else 1.20,
+        btts=acc["btts"] / cnt, over25=acc["over25"] / cnt,
+    )
+
+
+# ---------------------------------------------------------------- Poisson
+
+def pois(k, lam):
+    return math.exp(-lam) * lam ** k / math.factorial(k)
+
+
+def dc_tau(i, j, lam, mu, rho=-0.06):
+    if i == 0 and j == 0:
+        return 1 - lam * mu * rho
+    if i == 0 and j == 1:
+        return 1 + lam * rho
+    if i == 1 and j == 0:
+        return 1 + mu * rho
+    if i == 1 and j == 1:
+        return 1 - rho
+    return 1.0
+
+
+def score_grid(lh, la, rho=-0.06, maxg=9):
+    grid = {}
+    tot = 0
+    for i in range(maxg + 1):
+        for j in range(maxg + 1):
+            p = pois(i, lh) * pois(j, la) * dc_tau(i, j, lh, la, rho)
+            p = max(p, 0)
+            grid[(i, j)] = p
+            tot += p
+    for k in grid:
+        grid[k] /= tot
+    return grid
+
+
+def market_probs(grid):
+    p1 = sum(p for (i, j), p in grid.items() if i > j)
+    px = sum(p for (i, j), p in grid.items() if i == j)
+    p2 = sum(p for (i, j), p in grid.items() if i < j)
+    ov = lambda line: sum(p for (i, j), p in grid.items() if i + j > line)
+    btts = sum(p for (i, j), p in grid.items() if i > 0 and j > 0)
+    top = sorted(grid.items(), key=lambda kv: -kv[1])[:5]
+    return dict(
+        p1=p1, px=px, p2=p2, btts=btts,
+        over15=ov(1.5), over25=ov(2.5), over35=ov(3.5), over45=ov(4.5),
+        under25=1 - ov(2.5), under35=1 - ov(3.5),
+        scores=[{"score": f"{i}-{j}", "prob": round(p * 100, 1)} for (i, j), p in top],
+    )
+
+
+def total_line_probs(lam, line, dist="poisson"):
+    """Toplam korner/kart için üst-alt olasılığı."""
+    if lam is None or lam <= 0:
+        return None
+    # aşırı dağılım (overdispersion) düzeltmesi: negatif binom yaklaşımı
+    over = 1 - sum(pois(k, lam) for k in range(0, int(line) + 1))
+    over = min(max(over, 0.01), 0.99)
+    # Poisson korner için fazla keskin; hafifçe ortalamaya çek
+    over = 0.85 * over + 0.15 * 0.5
+    return dict(over=over, under=1 - over, lambda_=lam)
+
+
+def shrink(value, prior, n, k=5.0):
+    if value is None:
+        return prior
+    return (value * n + prior * k) / (n + k)
+
+
+def implied(odds_list):
+    """Marjı temizlenmiş piyasa olasılıkları (proportional)."""
+    if not odds_list or any((o is None or o <= 1.01) for o in odds_list):
+        return None
+    raw = [1.0 / o for o in odds_list]
+    s = sum(raw)
+    return [r / s for r in raw]
+
+
+# ---------------------------------------------------------------- ana analiz
+
+def analyze_fixture(fx, data):
+    div = fx["div"]
+    lg_games = data["games_by_div"].get(div, [])
+    base = data["base_by_div"].get(div)
+    if not base or len(lg_games) < 20:
+        return None
+
+    hs = team_stats(lg_games, fx["home"])
+    as_ = team_stats(lg_games, fx["away"])
+    nh, na = hs["n"]["home"], as_["n"]["away"]
+    if nh + na < 4:
+        return None  # veri yetersiz
+
+    # --- hücum/savunma güçleri (ağırlıklı, ortalamaya çekilmiş)
+    h_gf = shrink(per(hs, "home", "gf"), base["hg"], nh)
+    h_ga = shrink(per(hs, "home", "ga"), base["ag"], nh)
+    a_gf = shrink(per(as_, "away", "gf"), base["ag"], na)
+    a_ga = shrink(per(as_, "away", "ga"), base["hg"], na)
+
+    lam_h = (h_gf / base["hg"]) * (a_ga / base["hg"]) * base["hg"]
+    lam_a = (a_gf / base["ag"]) * (h_ga / base["ag"]) * base["ag"]
+
+    # xG harmanı (varsa) — %30 ağırlık
+    hxg = shrink(per(hs, "home", "xg"), base["hxg"], hs["home"].get("xg_n", 0))
+    axg = shrink(per(as_, "away", "xg"), base["axg"], as_["away"].get("xg_n", 0))
+    hxga = shrink(per(hs, "home", "xg_ag"), base["axg"], hs["home"].get("xg_n", 0))
+    axga = shrink(per(as_, "away", "xg_ag"), base["hxg"], as_["away"].get("xg_n", 0))
+    lam_h = 0.7 * lam_h + 0.3 * (0.5 * hxg + 0.5 * axga)
+    lam_a = 0.7 * lam_a + 0.3 * (0.5 * axg + 0.5 * hxga)
+    lam_h = min(max(lam_h, 0.25), 4.2)
+    lam_a = min(max(lam_a, 0.2), 4.0)
+
+    # --- SAKATLIK / KADRO DÜZELTMESİ -------------------------------------
+    squad = {"home": None, "away": None}
+    adj_h = adj_a = 1.0
+    if squads is not None:
+        for side, team_name, div_code in (("home", fx["home"], div), ("away", fx["away"], div)):
+            try:
+                info = squads.injuries_for(team_name, div_code)
+            except Exception:
+                info = {"available": False, "players": []}
+            if info.get("available") and info.get("players"):
+                # "Ruled Out" = kesin eksik → ağır; yüzde ihtimaller → hafif
+                severity = 0.0
+                ruled = 0
+                for p_ in info["players"]:
+                    st = str(p_.get("status", ""))
+                    if "ruled out" in st.lower():
+                        severity += 1.0
+                        ruled += 1
+                    elif "%" in st:
+                        try:
+                            pct = int(re.sub(r"[^0-9]", "", st) or 100)
+                        except Exception:
+                            pct = 50
+                        severity += 0.35 * (1 - pct / 100.0)
+                mult = max(0.82, 1.0 - 0.035 * severity)   # en fazla %18 düşüş
+                if side == "home":
+                    adj_h = mult
+                else:
+                    adj_a = mult
+                squad[side] = dict(count=len(info["players"]), ruled_out=ruled,
+                                   mult=round(mult, 3),
+                                   players=[dict(player=p_.get("player"), reason=p_.get("reason"),
+                                                 return_date=p_.get("return_date"),
+                                                 status=p_.get("status")) for p_ in info["players"]])
+    lam_h *= adj_h
+    lam_a *= adj_a
+
+    grid = score_grid(lam_h, lam_a)
+    mp = market_probs(grid)
+
+    # --- korner modeli
+    lc = base["hc"] + base["ac"]
+    h_c = shrink(per(hs, "home", "corners"), base["hc"], hs["home"].get("corners_n", 0))
+    a_c = shrink(per(as_, "away", "corners"), base["ac"], as_["away"].get("corners_n", 0))
+    h_ca = shrink(per(hs, "home", "corners_ag"), base["ac"], hs["home"].get("corners_n", 0))
+    a_ca = shrink(per(as_, "away", "corners_ag"), base["hc"], as_["away"].get("corners_n", 0))
+    exp_h_corners = max(2.0, (h_c * 0.6 + a_ca * 0.4))
+    exp_a_corners = max(1.8, (a_c * 0.6 + h_ca * 0.4))
+    exp_corners = exp_h_corners + exp_a_corners
+    corn = {ln: total_line_probs(exp_corners, ln) for ln in (8.5, 9.5, 10.5)}
+
+    # --- kart modeli
+    hy = shrink(per(hs, "home", "yellows"), base["hy"], hs["home"].get("yellows_n", 0))
+    ay = shrink(per(as_, "away", "yellows"), base["ay"], as_["away"].get("yellows_n", 0))
+    exp_cards = (hy + ay) * 1.06  # derbi/kritik maç düzeltmesi
+    cards = {ln: total_line_probs(exp_cards, ln) for ln in (3.5, 4.5)}
+
+    # --- ilk yarı
+    ht_share = base.get("ht_share") or 0.45
+    lam_ht = (lam_h + lam_a) * ht_share
+    p_ht_over05 = min(0.97, 1 - math.exp(-lam_ht))
+
+    # --- piyasa karşılaştırması / değer (edge)
+    markets = []
+    imp = implied([fx.get("oh"), fx.get("od"), fx.get("oa")])
+    if imp:
+        for name, p, o in (("Ev Sahibi Kazanır (1)", mp["p1"], fx["oh"]),
+                           ("Beraberlik (X)", mp["px"], fx["od"]),
+                           ("Deplasman Kazanır (2)", mp["p2"], fx["oa"])):
+            if o and o > 1.01:
+                markets.append(dict(label=name, model=p, market=imp[["1", "X", "2"].index(
+                    "1" if "1)" in name else ("X" if "X)" in name else "2"))],
+                    odds=o, edge=p - imp[["1", "X", "2"].index(
+                        "1" if "1)" in name else ("X" if "X)" in name else "2"))]))
+    oo, ou = fx.get("o_over"), fx.get("o_under")
+    imp25 = implied([oo, ou])
+    if imp25:
+        markets.append(dict(label="2.5 Üst", model=mp["over25"], market=imp25[0], odds=oo, edge=mp["over25"] - imp25[0]))
+        markets.append(dict(label="2.5 Alt", model=mp["under25"], market=imp25[1], odds=ou, edge=mp["under25"] - imp25[1]))
+    # model içi diğer hatlar (piyasa oranı yoksa model olasılığı ile)
+    for label, p in (("1.5 Üst", mp["over15"]), ("3.5 Üst", mp["over35"]),
+                     ("KG Var", mp["btts"]), ("KG Yok", 1 - mp["btts"])):
+        markets.append(dict(label=label, model=p, market=None, odds=None, edge=None))
+    for ln, d in corn.items():
+        if d:
+            markets.append(dict(label=f"{ln} Korner Üst", model=d["over"], market=None, odds=None, edge=None))
+            markets.append(dict(label=f"{ln} Korner Alt", model=d["under"], market=None, odds=None, edge=None))
+
+    # --- KALİBRASYON: piyasa varsa modeli piyasayla harmanla (piyasa = en iyi tahminci)
+    #     blend = 0.55*model + 0.45*piyasa  → aşırı uç olasılıkları dizginler
+    MARKET_W = 0.45
+    for m in markets:
+        m["blend"] = m["model"]
+        if m["market"] is not None:
+            m["blend"] = (1 - MARKET_W) * m["model"] + MARKET_W * m["market"]
+            m["edge"] = m["blend"] - m["market"]   # harman sonrası kalan değer
+        m["fair"] = round(1 / m["blend"], 2) if m["blend"] > 0.02 else None
+
+    # --- "öne çıkan seçim": bariz hatları (1.5 Üst gibi) dışla, faydalı aralıkta en iyiyi seç
+    TRIVIAL = {"1.5 Üst"}
+    useful = [m for m in markets
+              if m["label"] not in TRIVIAL and 0.50 <= m["blend"] <= 0.92]
+    def usefulness(m):
+        return m["blend"] + 1.6 * max(0.0, m.get("edge") or 0.0)
+    best_model = max(useful, key=usefulness) if useful else (max(markets, key=lambda m: m["blend"]) if markets else None)
+
+    # --- sıralama skoru: seçim olasılığı + değer + veri kalitesi (0-100)
+    best = max([m for m in markets if m.get("edge") is not None], key=lambda m: m["edge"], default=None)
+    edge_pos = max(0.0, best["edge"]) if best else 0.0
+    dataq = min(len(lg_games), 240) / 240
+    squad_penalty = 1.0 - 0.05 * ((1 - adj_h) / 0.18 + (1 - adj_a) / 0.18) / 2  # belirsizlik cezası
+    score = (100 * (0.78 * (best_model["blend"] if best_model else 0.3)
+                    + 0.14 * min(edge_pos, 0.07) / 0.07
+                    + 0.08 * dataq)) * max(0.85, squad_penalty)
+    score = min(max(score, 5), 96)
+    conf = 100 * (best_model["blend"] if best_model else 0.3)  # "model güveni" = seçimin kalibre olasılığı
+
+    # --- form (son 6 maç, tüm saha)
+    def form(games, team):
+        n = norm(team)
+        seq = []
+        for g in reversed(games):
+            if norm(g["home"]) == n or norm(g["away"]) == n:
+                is_h = norm(g["home"]) == n
+                gf, ga = (g["hg"], g["ag"]) if is_h else (g["ag"], g["hg"])
+                seq.append("G" if gf > ga else ("B" if gf == ga else "M"))
+            if len(seq) >= 6:
+                break
+        return seq[::-1]
+
+    ref_stats = data["ref_stats"].get(norm(fx.get("ref") or ""))
+    return dict(
+        div=div, league=fx["league"], date=fx["date"], time=fx["time"],
+        home=fx["home"], away=fx["away"], referee=fx.get("ref") or "",
+        lambdas=dict(home=round(lam_h, 2), away=round(lam_a, 2)),
+        probs={k: round(v * 100, 1) for k, v in mp.items() if k != "scores"},
+        scores=mp["scores"],
+        corners=dict(expected=round(exp_corners, 1), home=round(exp_h_corners, 1),
+                     away=round(exp_a_corners, 1),
+                     lines={str(k): {"over": round(v["over"] * 100, 1), "under": round(v["under"] * 100, 1)}
+                            for k, v in corn.items() if v}),
+        cards=dict(expected=round(exp_cards, 1),
+                   lines={str(k): {"over": round(v["over"] * 100, 1), "under": round(v["under"] * 100, 1)}
+                          for k, v in cards.items() if v}),
+        first_half=dict(over05=round(p_ht_over05 * 100, 1),
+                        ht_share_pct=round(ht_share * 100, 1),
+                        second_half_share_pct=round((1 - ht_share) * 100, 1)),
+        markets=[dict(label=m["label"], model=round(m["blend"] * 100, 1),
+                      raw_model=round(m["model"] * 100, 1),
+                      market=(round(m["market"] * 100, 1) if m["market"] is not None else None),
+                      odds=m["odds"], edge=(round(m["edge"] * 100, 1) if m["edge"] is not None else None),
+                      fair=m["fair"]) for m in
+                 sorted(markets, key=lambda m: -(m["edge"] if m["edge"] is not None else -9))],
+        best_value=dict(label=best["label"], edge=round(best["edge"] * 100, 1), odds=best["odds"]) if best and best["edge"] > 0.008 else None,
+        best_model_pick=dict(label=best_model["label"], model=round(best_model["blend"] * 100, 1)) if best_model else None,
+        confidence=round(conf, 1),
+        score=round(score, 1),
+        form=dict(home=form(lg_games, fx["home"]), away=form(lg_games, fx["away"])),
+        samples=dict(home_home_matches=nh, away_away_matches=na),
+        squad=squad,
+        lambda_adj=dict(home=round(adj_h, 3), away=round(adj_a, 3)),
+        referee_stats=ref_stats,
+    )
+
+
+# ---------------------------------------------------------------- veri yükleme
+
+def build_data():
+    games_by_div = defaultdict(list)
+    base_by_div = {}
+    ref_cards = defaultdict(lambda: [0.0, 0.0])
+    for div in DIVS:
+        if div in ("EC", "SC0"):  # alt ligler: sadece güncel sezon
+            games_by_div[div] = load_results(div, "2627", 1.0)
+        else:
+            games_by_div[div] = load_results(div, "2627", 1.0) + load_results(div, "2526", 0.35)
+        b = league_baseline(games_by_div[div])
+        if b:
+            base_by_div[div] = b
+        for g in games_by_div[div]:
+            if g["ref"] and g["hy"] is not None and g["ay"] is not None:
+                rec = ref_cards[norm(g["ref"])]
+                rec[0] += (g["hy"] + g["ay"] + 2 * (g["hr"] or 0) + 2 * (g["ar"] or 0)) * g["w"]
+                rec[1] += g["w"]
+    ref_stats = {k: dict(matches=int(v[1]), avg_cards=round(v[0] / v[1], 2))
+                 for k, v in ref_cards.items() if v[1] >= 3}
+    return dict(games_by_div=games_by_div, base_by_div=base_by_div, ref_stats=ref_stats)
+
+
+def news(team, limit=6, query=None, lang="tr"):
+    """Google News RSS — 'neler konuşuluyor'."""
+    q = urllib.parse.quote(query or team)
+    if lang != "tr":
+        loc = {"en": ("en-GB", "GB", "GB:en"), "de": ("de", "DE", "DE:de"), "es": ("es", "ES", "ES:es"),
+               "it": ("it", "IT", "IT:it"), "fr": ("fr", "FR", "FR:fr")}.get(lang, ("en-GB", "GB", "GB:en"))
+        url = f"https://news.google.com/rss/search?q={q}&hl={loc[0]}&gl={loc[1]}&ceid={loc[2]}"
+        path = os.path.join(CACHE, "news_" + norm(team)[:40] + "_" + lang + ".xml")
+        try:
+            raw = _get(url, path, max_age=1800)
+            root = ET.fromstring(raw)
+        except Exception:
+            return []
+        out = []
+        for item in root.iter("item"):
+            title = (item.findtext("title") or "").strip()
+            if title:
+                out.append(dict(title=title, link=(item.findtext("link") or "").strip(),
+                                date=(item.findtext("pubDate") or "").strip(), source=""))
+            if len(out) >= limit:
+                break
+        return out
+    url = f"https://news.google.com/rss/search?q={q}&hl=tr&gl=TR&ceid=TR:tr"
+    path = os.path.join(CACHE, "news_" + norm(team)[:40] + ".xml")
+    try:
+        raw = _get(url, path, max_age=1800)
+        root = ET.fromstring(raw)
+    except Exception:
+        return []
+    out = []
+    for item in root.iter("item"):
+        title = (item.findtext("title") or "").strip()
+        link = (item.findtext("link") or "").strip()
+        pub = (item.findtext("pubDate") or "").strip()
+        src = item.findtext("{http://news.google.com/rss}source") or ""
+        if title:
+            out.append(dict(title=title, link=link, date=pub, source=src))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def fixtures_for(date_str=None, force=False):
+    fx = load_fixtures(force=force)
+    if date_str:
+        fx = [f for f in fx if f["date"] == date_str]
+    return fx
+
+
+def scan(date_str=None, top=6, min_conf=0):
+    data = build_data()
+    out = []
+    for f in fixtures_for(date_str):
+        a = analyze_fixture(f, data)
+        if a and a["score"] >= min_conf:
+            out.append(a)
+    out.sort(key=lambda a: -a["score"])
+    return out[:top], len(fixtures_for(date_str))
+
+
+def evaluate_pick(home, away, div, pick_text, data=None):
+    """Kullanıcının yapıştırdığı tahmini değerlendirir."""
+    data = data or build_data()
+    fx = dict(div=div, league=DIVS.get(div, div), date="", time="",
+              home=home, away=away, ref="", oh=None, od=None, oa=None,
+              o_over=None, o_under=None)
+    a = analyze_fixture(fx, data)
+    if not a:
+        return dict(error="Bu maç için yeterli istatistik yok (lig kodu veya takım adı hatalı olabilir).")
+
+    _t = unicodedata.normalize("NFKD", str(pick_text or "")).encode("ascii", "ignore").decode().lower()
+    p = " " + re.sub(r"[^a-z0-9]+", " ", _t).strip() + " "
+    C, P, F = a["corners"]["lines"], a["probs"], a["first_half"]
+
+    def cl(line):
+        return C.get(line, {}).get("over", 50.0)
+
+    mapping = [
+        # (aranacak kalıp, etiket, olasılık) — uzun kalıplar önce denenir
+        ("2 5 ust", "2.5 Üst", P["over25"]), ("25ust", "2.5 Üst", P["over25"]),
+        ("over 2 5", "2.5 Üst", P["over25"]), ("2 5 alt", "2.5 Alt", P["under25"]),
+        ("under 2 5", "2.5 Alt", P["under25"]),
+        ("3 5 ust", "3.5 Üst", P["over35"]), ("3 5 alt", "3.5 Alt", P["under35"]),
+        ("1 5 ust", "1.5 Üst", P["over15"]), ("1 5 alt", "1.5 Alt", P["over15"] and 100 - P["over15"]),
+        ("4 5 ust", "4.5 Üst", P["over45"]),
+        ("8 5 korner ust", "8.5 Korner Üst", cl("8.5")),
+        ("8 5 korner alt", "8.5 Korner Alt", 100 - cl("8.5")),
+        ("9 5 korner ust", "9.5 Korner Üst", cl("9.5")),
+        ("9 5 korner alt", "9.5 Korner Alt", 100 - cl("9.5")),
+        ("10 5 korner ust", "10.5 Korner Üst", cl("10.5")),
+        ("10 5 korner alt", "10.5 Korner Alt", 100 - cl("10.5")),
+        ("korner ust", "9.5 Korner Üst", cl("9.5")),
+        ("korner alt", "9.5 Korner Alt", 100 - cl("9.5")),
+        ("kg var", "KG Var", P["btts"]), ("karsilikli", "KG Var", P["btts"]),
+        ("kg yok", "KG Yok", 100 - P["btts"]),
+        ("ilk yari 0 5 ust", "İY 0.5 Üst", F["over05"]),
+        ("iy 0 5 ust", "İY 0.5 Üst", F["over05"]),
+        (" kart", "Kart (4.5 Üst)", a["cards"]["lines"].get("4.5", {}).get("over", 50)),
+        ("cifte sans", "Çifte Şans (1X)", P["p1"] + P["px"]),
+        ("1x", "Çifte Şans (1X)", P["p1"] + P["px"]),
+        ("ev sahibi", "Ev Sahibi Kazanır (1)", P["p1"]),
+        ("deplasman", "Deplasman Kazanır (2)", P["p2"]),
+        ("beraberlik", "Beraberlik (X)", P["px"]),
+        (" 1 ", "Ev Sahibi Kazanır (1)", P["p1"]),
+        (" 2 ", "Deplasman Kazanır (2)", P["p2"]),
+        (" x ", "Beraberlik (X)", P["px"]),
+        ("ms 1", "Ev Sahibi Kazanır (1)", P["p1"]),
+        ("ms 2", "Deplasman Kazanır (2)", P["p2"]),
+    ]
+    hit = None
+    for pat, label, prob in mapping:
+        if pat in p:
+            hit = (label, prob)
+            break
+    if not hit:
+        return dict(error="Tahmin metni tanınamadı. Örnek: '2.5 Üst', 'KG Var', 'MS 1', '9.5 Korner Üst'",
+                    analysis=a)
+    label, prob = hit
+    verdict = ("Güçlü" if prob >= 70 else "Makul" if prob >= 58 else
+               "Riskli" if prob >= 45 else "Zayıf")
+    return dict(pick=label, model_prob=round(prob, 1), verdict=verdict,
+                comment=("İstatistikler bu tercihi destekliyor." if prob >= 70 else
+                         "Tercih mantıklı ama garanti değil; %30-40 ters sonuç ihtimali var." if prob >= 58 else
+                         "İstatistikler bu tercihin arkasında durmuyor; model tersini daha olası görüyor."),
+                analysis=a)
+
+
+if __name__ == "__main__":
+    t0 = time.time()
+    top, total = scan(None, top=8)
+    print(f"taranan fikstür: {total} | süre: {time.time()-t0:.1f}s")
+    for a in top:
+        print(f"[{a['score']:>5.1f}|{a['confidence']:>5.1f}%] {a['league']:<18} {a['home']} - {a['away']}  "
+              f"1X2 {a['probs']['p1']}/{a['probs']['px']}/{a['probs']['p2']}  "
+              f"λ {a['lambdas']['home']}-{a['lambdas']['away']}  "
+              f"{a['best_value']['label'] if a['best_value'] else '-'} (edge {a['best_value']['edge'] if a['best_value'] else 0})")
