@@ -20,6 +20,11 @@ TRIVIAL = {
 # ---------------------------------------------------------------- ÜST ONLY
 # Kullanici karari: ALT bahis onerilmez. Yalnizca UST yonlu secimler.
 # "KG Yok" ve "Alt" iceren tum etiketler elenir.
+def _bariz_mi(label):
+    """1.5 Üst gibi çok yüksek olasılıklı 'ucuz' hatlar banko için uygun değil."""
+    return label in ("1.5 Üst", "0.5 Üst")
+
+
 def _ust_mu(label):
     """Etiket bir UST (over) secimi mi?"""
     if "Alt" in label:
@@ -209,7 +214,8 @@ def gol_analizi(analyses, n=3):
     ⚽ GOL butonu — yalnızca GOL ÜST hatları (2.5 Üst / 3.5 Üst / KG Var).
     Alt bahis yok; sadece üst.
     """
-    GOL_ETIKET = {"2.5 Üst", "3.5 Üst", "4.5 Üst", "KG Var"}
+    # Kullanici istegi: 1.5 / 2.5 / 3.5 ve KG Var
+    GOL_ETIKET = {"1.5 Üst", "2.5 Üst", "3.5 Üst", "KG Var"}
     aday = []
     for a in analyses or []:
         for m in a.get("markets") or []:
@@ -217,7 +223,7 @@ def gol_analizi(analyses, n=3):
             if lbl not in GOL_ETIKET:
                 continue
             p = (m.get("model") or 0) / 100.0
-            if p < 0.45 or p > 0.95:
+            if p < 0.45 or p > 0.97:
                 continue
             e = (m.get("edge") or 0) / 100.0
             aday.append(dict(
@@ -227,12 +233,23 @@ def gol_analizi(analyses, n=3):
                 secim=lbl, olasilik=round(p * 100, 1),
                 oran=m.get("fair"), market_oran=m.get("odds"),
                 edge=(round(e * 100, 1) if m.get("edge") is not None else None),
-                puan=round((p - 0.45 * max(0.0, -e)) * 100, 2),
+                puan=round((p - 0.45 * max(0.0, -e) - (0.09 if _bariz_mi(lbl) else 0)) * 100, 2),
                 mac_id=a.get("home", "") + "|" + a.get("away", ""),
                 beklenen_gol=a.get("lambdas"),
+                bariz=_bariz_mi(lbl),
             ))
     aday.sort(key=lambda x: -x["puan"])
-    return dict(liste=_essiz(aday, n), not_="Yalnızca gol ÜST hatları (2.5 / 3.5 / 4.5 Üst, KG Var).")
+    liste = _essiz(aday, n)
+    # her hat icin en iyi mac (1.5 / 2.5 / 3.5 / KG Var)
+    hatlar = {}
+    for x in aday:
+        lbl = x["secim"]
+        if lbl not in hatlar or x["puan"] > hatlar[lbl]["puan"]:
+            hatlar[lbl] = x
+    sira = ["1.5 Üst", "2.5 Üst", "3.5 Üst", "KG Var"]
+    hat_listesi = [hatlar[k] for k in sira if k in hatlar]
+    return dict(liste=liste, hatlar=hat_listesi,
+                not_="Yalnızca gol ÜST hatları: 1.5 / 2.5 / 3.5 Üst ve KG Var. Alt yok.")
 
 
 def korner_analizi(analyses, n=3):

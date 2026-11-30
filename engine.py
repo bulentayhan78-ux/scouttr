@@ -212,6 +212,127 @@ def load_fixtures(force=False):
     return out
 
 
+
+
+# ---------------------------------------------------------------- ESPN fikstür
+# football-data yalnizca ~5 gun verir ve gelecek gunleri bos birakir.
+# ESPN public API 7 gun ileriyi verir -> "her gun tum maclar" icin kullanilir.
+_espn_fx_cache = {"t": 0, "list": None}
+
+
+def espn_fixtures(gun_ileri=7, gun_geri=0, force=False):
+    """
+    ESPN'den cok gunlu fikstur cekip football-data takim adlarina cevirir.
+    Donen kayitlar load_fixtures() ile ayni sekilde: div, league, date, time, home, away
+    (date = UTC tarih, time = UTC saat — diger katmanlar TSİ'ye cevirir)
+    """
+    import time as _t
+    if not force and _espn_fx_cache["list"] is not None and (_t.time() - _espn_fx_cache["t"]) < 900:
+        return _espn_fx_cache["list"]
+    try:
+        import live
+    except Exception:
+        return []
+
+    import datetime as _dt
+    data = build_data()
+    gbd = data["games_by_div"]
+    fd_teams = {}
+    for div, games in gbd.items():
+        ss = set()
+        for g in games[-450:]:
+            ss.add(g["home"]); ss.add(g["away"])
+        fd_teams[div] = ss
+
+    def resolve(name, div):
+        for t in (fd_teams.get(div) or ()):
+            if live.isim_eslesir(name, t):
+                return t
+        return None
+
+    today = _dt.date.today()
+    out, seen = [], set()
+    for off in range(-abs(gun_geri), gun_ileri + 1):
+        d = today + _dt.timedelta(days=off)
+        dmy = f"{d.day:02d}/{d.month:02d}/{d.year}"
+        for div, slug in live.ESPN_SLUG.items():
+            try:
+                evs = live.scoreboard(slug, dmy)
+            except Exception:
+                continue
+            for ev in evs:
+                if ev.get("state") != "pre":
+                    continue                       # sadece baslamamis
+                h = resolve(ev["home"], div)
+                a = resolve(ev["away"], div)
+                if not (h and a):
+                    continue                       # ikisi de taninmali
+                key = (div, norm(h), norm(a), ev["date"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                # ESPN date: '2026-11-30' + saat ISO
+                iso = (ev.get("date") or "") + "T" + "00:00"
+                dd, tt = _iso_to_utc(ev)
+                out.append(dict(
+                    div=div, league=DIVS.get(div, div),
+                    date=dd, time=tt,
+                    home=h, away=a, ref="",
+                    oh=None, od=None, oa=None,
+                    o_over=None, o_under=None,
+                    kaynak="espn",
+                    espn_id=ev.get("id"),
+                    espn_slug=slug,
+                    espn_home=ev.get("home"), espn_away=ev.get("away"),
+                ))
+    _espn_fx_cache["list"] = out
+    _espn_fx_cache["t"] = _t.time()
+    return out
+
+
+def _iso_to_utc(ev):
+    """ESPN ev -> (dd/mm/yyyy, HH:MM) UTC."""
+    import datetime as _dt
+    raw = ev.get("_raw_date")
+    if not raw:
+        raw = ev.get("date") or ""
+    try:
+        s = raw.replace("Z", "")
+        if len(s) <= 10:
+            dt = _dt.datetime.strptime(s, "%Y-%m-%d")
+        else:
+            dt = _dt.datetime.fromisoformat(s)
+        return f"{dt.day:02d}/{dt.month:02d}/{dt.year}", f"{dt.hour:02d}:{dt.minute:02d}"
+    except Exception:
+        d = (ev.get("date") or "")[:10].split("-")
+        if len(d) == 3:
+            return f"{d[2]}/{d[1]}/{d[0]}", "00:00"
+        return ev.get("date") or "", "00:00"
+
+
+def tum_fikstur(gun_ileri=7, force=False):
+    """
+    Birlesik fikstur: football-data + ESPN (tekrarlar ayiklanir).
+    Her gunun tum maclarini kapsar.
+    """
+    out = []
+    seen = set()
+
+    def ekle(f):
+        k = (f.get("div"), norm(f.get("home")), norm(f.get("away")),
+             (f.get("date") or "")[:10])
+        if k in seen:
+            return
+        seen.add(k)
+        out.append(f)
+
+    for f in load_fixtures(force=force):
+        ekle(f)
+    for f in espn_fixtures(gun_ileri=gun_ileri, force=force):
+        ekle(f)
+    return out
+
+
 # ---------------------------------------------------------------- istatistik
 
 def team_stats(games, name):
@@ -657,12 +778,13 @@ def fixtures_for(date_str=None, force=False):
 def scan(date_str=None, top=6, min_conf=0):
     data = build_data()
     out = []
-    for f in fixtures_for(date_str):
+    # yalnizca henuz baslamamis maclar + TSİ saatleri
+    for f in sadece_baslamamis(fixtures_for(date_str)):
         a = analyze_fixture(f, data)
         if a and a["score"] >= min_conf:
             out.append(a)
-    out.sort(key=lambda a: -a["score"])
-    return out[:top], len(fixtures_for(date_str))
+    out.sort(key=lambda a: (a.get("date") or "", a.get("time") or "", -a["score"]))
+    return (out if not top else out[:top]), len(out)
 
 
 def evaluate_pick(home, away, div, pick_text, data=None):
