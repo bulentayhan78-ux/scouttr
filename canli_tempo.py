@@ -17,8 +17,23 @@ Hiçbir sayı %100 değildir; bunlar sinyaldir, garanti değil.
 import math
 
 # ---------------------------------------------------------------- lig normali
-# Bir futbol maçında 90 dakikada ortalama üretim.
-# Kaynak: football-data lig ortalamaları (E0/SP1/I1/D1/F1 karışık).
+# OLÇULMÜŞ DEĞERLER (tur 31). Kaynak: 9.308 maç, football-data 25/26 + 26/27.
+# Kritik: gol dağılımı 90 dakikaya DÜZ DEĞİL. 2. yarı %27 daha gollü.
+#   1. yarı: 11.445 gol / 9.308 maç = 1,23 gol  -> dakika başı 0,02733
+#   2. yarı: 14.501 gol / 9.308 maç = 1,56 gol  -> dakika başı 0,03463
+GOL_HIZ_1Y = 1.23 / 45.0      # gol / dakika (0-45)
+GOL_HIZ_2Y = 1.56 / 45.0      # gol / dakika (45-90)
+
+# Devre arası skor farkına göre 2. yarı düzeltmesi — ÖLÇÜLDÜ, neredeyse düz.
+# Eski kod 2 fark->0.95, 3+ fark->0.82 diyordu; gerçek 1.02 ve 0.95.
+# Yani "maç koptu" varsayımı YANLIŞ: takımlar fark ne olursa olsun gol atıyor.
+SKOR_CARpan_2Y = {0: 0.97, 1: 1.02, 2: 1.02, 3: 0.95}
+SKOR_CARpan_2Y_VARSAYILAN = 0.95
+
+# 1. yarı içi: gol hızı sabit kabul edilir (ölçüm: 0-45 düz).
+# İkinci yarı başlarken skor düzeltmesi devreye girer.
+
+# Bir futbol maçında 90 dakikada ortalama üretim (tempo bileşenleri için).
 BAZ = dict(
     sut=25.0,        # toplam şut / 90 dk
     isabetli=8.5,    # isabetli şut / 90 dk
@@ -35,6 +50,40 @@ def _f(x, d=0.0):
         return float(x)
     except (TypeError, ValueError):
         return d
+
+
+def gol_hizi(dk):
+    """Verilen dakikadaki anlık gol hızı (gol/dakika). ÖLÇÜLMÜŞ."""
+    return GOL_HIZ_1Y if dk <= 45 else GOL_HIZ_2Y
+
+
+def _skor_carpan_olculen(dk, hs, as_):
+    """2. yarıda skor farkına göre ölçülmüş düzeltme (1. yarıda 1.00)."""
+    if dk <= 45:
+        return 1.0
+    fark = abs(int(hs) - int(as_))
+    return SKOR_CARpan_2Y.get(fark, SKOR_CARpan_2Y_VARSAYILAN)
+
+
+def lam_kalan_hesapla(dk, tempo=1.0, hs=0, as_=0, kirmizi=0):
+    """Kalan dakikalarda beklenen gol (λ). ÖLÇÜLMÜŞ gol hızlarıyla.
+
+    dakika 45'i geçiyorsa 1. ve 2. yarı ayrı ayrı toplanır.
+    """
+    dk = max(0, min(90, int(dk)))
+    lam = 0.0
+    if dk < 45:
+        lam += GOL_HIZ_1Y * (45 - dk) * 1.0
+        lam += GOL_HIZ_2Y * 45 * _skor_carpan_olculen(60, hs, as_) * 0.0
+        # 2. yarı tamamı: skor düzeltmesi devre arası skoruna göre ama
+        # elimizde şu anki skor var; ileride değişebilir -> 1.00 kabul
+        lam += GOL_HIZ_2Y * 45
+    else:
+        lam += GOL_HIZ_2Y * (90 - dk) * _skor_carpan_olculen(dk, hs, as_)
+    lam *= max(0.25, min(3.0, tempo))
+    if kirmizi >= 1:
+        lam *= (1.0 + 0.10 * min(kirmizi, 2))
+    return max(0.01, min(4.5, lam))
 
 
 def dakika_oku(mac):
@@ -98,24 +147,21 @@ def tempo_hesapla(mac):
     tempo = sum(bilesen[k] * AGIRLIK[k] for k in AGIRLIK)
     tempo = max(0.25, min(3.0, tempo))          # uç değerleri kes
 
-    # --- 2) skor durumu düzeltmesi
-    fark = abs(hs - as_)
-    if fark == 0:
-        skor_carpan = 1.0
+    # --- 2) skor durumu düzeltmesi — ÖLÇÜLMÜŞ (9.308 maç)
+    fark = abs(int(hs) - int(as_))
+    skor_carpan = _skor_carpan_olculen(dk, hs, as_)
+    if dk <= 45:
+        skor_not = "ilk yarı — skor düzeltmesi yok"
+    elif fark == 0:
         skor_not = "beraberlik — iki takım da risk alabilir"
     elif fark == 1:
-        skor_carpan = 1.12
         skor_not = "1 fark — geride kalan baskı kurar"
     elif fark == 2:
-        skor_carpan = 0.95
-        skor_not = "2 fark — maç kopmuş olabilir"
+        skor_not = "2 fark — maç kopmuş sayılmaz, gol sürüyor"
     else:
-        skor_carpan = 0.82
-        skor_not = "3+ fark — maç bitmiş sayılır"
+        skor_not = "3+ fark — tempo hafif düşer"
 
-    # kırmızı kart: açık oyun, gol ihtimali artar
     if kirmizi >= 1:
-        skor_carpan *= (1.0 + 0.10 * min(kirmizi, 2))
         skor_not += f" · {int(kirmizi)} kırmızı kart"
 
     # --- 3) kalan dakika
@@ -123,14 +169,15 @@ def tempo_hesapla(mac):
     if kalan <= 0:
         return None
 
-    # --- 4) beklenen ek gol (λ) ve olasılık
-    lam_kalan = (BAZ["gol"] / 90.0) * tempo * skor_carpan * kalan
-    lam_kalan = max(0.02, min(4.5, lam_kalan))
+    # --- 4) beklenen ek gol (λ) — ÖLÇÜLMÜŞ gol hızlarıyla
+    #   Eski kod: (2.70/90) her dakika için DÜZ varsayıyordu -> 20. dakikada
+    #   olasılığı şişiriyor, 75+ dakikada eksik gösteriyordu. Artık 1. yarı
+    #   ve 2. yarı ayrı hızlarla hesaplanıyor.
+    lam_kalan = lam_kalan_hesapla(dk, tempo, hs, as_, kirmizi)
     p_gol = 1.0 - math.exp(-lam_kalan)
 
     # BAZ: ayni dakikadaki NORMAL bir mac (tempo 1.00) ne verir?
-    # Erken dakikada P zaten yuksektir; sinyal ancak bazin UZERINE cikinca anlamli.
-    lam_baz = (BAZ["gol"] / 90.0) * skor_carpan * kalan
+    lam_baz = lam_kalan_hesapla(dk, 1.0, hs, as_, kirmizi)
     p_baz = 1.0 - math.exp(-lam_baz)
     p_fark = (p_gol - p_baz) * 100.0
 
@@ -199,6 +246,8 @@ def tempo_hesapla(mac):
         tahmini_final=round(tahmini_final, 1),
         p_gol=round(p_gol * 100, 1),
         p_baz=round(p_baz * 100, 1),
+        gol_hiz=round(gol_hizi(dk) * 90.0, 2),   # bu yarının 90 dk'lik gol hızı
+        yari=("1. yarı" if dk <= 45 else "2. yarı"),
         p_fark=round(p_fark, 1),
         sinyal=sinyal,
         seviye=seviye,

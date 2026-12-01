@@ -1041,6 +1041,28 @@ def analyze_fixture(fx, data):
             m["edge"] = m["blend"] - m["market"]   # harman sonrası kalan değer
         m["fair"] = round(1 / m["blend"], 2) if m["blend"] > 0.02 else None
 
+    # --- PIYASA RAPORU (tur 31): kullaniciya "piyasa ne diyor" gosterilsin.
+    # Amac: %75 gibi bir sayiyi "banko" sanmayi onlemek. Marj ayiklanmis
+    # (de-vig) piyasa olasiligi, ham model ve aradaki fark ayri ayri tutulur.
+    for m in markets:
+        mk = m.get("market")            # marj ayiklanmis piyasa olasiligi (0-1)
+        md = m.get("model")
+        od = m.get("odds")
+        m["piyasa_ham"] = round(100.0 / od, 1) if od and od > 1.01 else None
+        if mk is not None and md is not None:
+            # model ve market IKISI DE 0-1 araliginda
+            m["model_yuzde"] = round(md * 100.0, 1)
+            m["piyasa_yuzde"] = round(mk * 100.0, 1)
+            m["fark_puan"] = round((md - mk) * 100.0, 1)      # model - piyasa (puan)
+        else:
+            m["fark_puan"] = None
+        # beklenen getiri: karar verirken kullanilan harman olasiligi x oran
+        if m["blend"] and od:
+            # blend 0-1 araliginda
+            m["beklenen_getiri"] = round((m["blend"] * od - 1) * 100, 1)
+        else:
+            m["beklenen_getiri"] = None
+
     # --- "öne çıkan seçim": bariz hatları (1.5 Üst gibi) dışla, faydalı aralıkta en iyiyi seç
     TRIVIAL = {"1.5 Üst"}
     useful = [m for m in markets
@@ -1095,6 +1117,10 @@ def analyze_fixture(fx, data):
                       raw_model=round(m["model"] * 100, 1),
                       market=(round(m["market"] * 100, 1) if m["market"] is not None else None),
                       odds=m["odds"], edge=(round(m["edge"] * 100, 1) if m["edge"] is not None else None),
+                      piyasa_ham=m.get("piyasa_ham"), fark_puan=m.get("fark_puan"),
+                      model_yuzde=m.get("model_yuzde"), piyasa_yuzde=m.get("piyasa_yuzde"),
+                      beklenen_getiri=m.get("beklenen_getiri"),
+                      piyasa_var=(m.get("market") is not None),
                       fair=m["fair"]) for m in
                  sorted(markets, key=lambda m: -(m["edge"] if m["edge"] is not None else -9))],
         best_value=dict(label=best["label"], edge=round(best["edge"] * 100, 1), odds=best["odds"]) if best and best["edge"] > 0.008 else None,
