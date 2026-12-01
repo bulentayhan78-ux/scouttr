@@ -47,6 +47,25 @@ ESPN_SLUG = {
     "FAC": "eng.fa", "LCUP": "eng.league_cup", "DFBP": "ger.dfb_pokal",
     "KNVB": "ned.cup", "LIB": "conmebol.libertadores",
     "CCC": "concacaf.champions", "ACLE": "afc.champions",
+    # --- v3 (tur 29): ulke kupalari + eleme turlari. ESPN'de dogrulandi. ---
+    "ESPC": "esp.copa_del_rey",     # Ispanya Kral Kupasi  (10 mac)
+    "ITAC": "ita.coppa_italia",     # Italya Kupasi
+    "FRAC": "fra.coupe_de_france",  # Fransa Kupasi       (11 mac)
+    "ENGT": "eng.trophy",           # Ingiltere EFL Trophy
+    "UCLQ": "uefa.champions_qual",  # Sampiyonlar Ligi elemesi
+    "UELQ": "uefa.europa_qual",     # Avrupa Ligi elemesi (12 mac)
+    "USC":  "uefa.super_cup",       # UEFA Super Kupa
+    "MEXC": "mex.copa_mx",          # Meksika Kupasi
+    "USOC": "usa.open",             # ABD Open Cup
+    "ARGC": "arg.copa",             # Arjantin Kupasi
+    # --- v4 (tur 30): alt ligler. ESPN'de dogrulandi. ---
+    "N2": "ned.2",     # Hollanda Eerste Divisie  (5 mac)
+    "F2": "fra.2",     # Fransa Ligue 2           (6 mac)
+    "E5": "eng.5",     # Ingiltere National League
+    "T2": "tur.2",     # Turkiye 1. Lig
+    "I3": "ita.3",     # Italya Serie C
+    "MYS1": "mys.1",   # Malezya Super Ligi
+    "SGP1": "sgp.1",   # Singapur Premier Ligi
 }
 
 # ESPN → football-data isim farkları (alt-dize eşleşmesi yetmeyenler)

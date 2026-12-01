@@ -49,8 +49,37 @@ SPORTOTO_DIVS = {
     "FAC": "FA Cup", "LCUP": "Carabao Cup", "DFBP": "DFB-Pokal",
     "KNVB": "KNVB Beker", "LIB": "Copa Libertadores",
     "CCC": "CONCACAF Şampiyonlar", "ACLE": "AFC Şampiyonlar Ligi",
+    # --- tur 29: ulke kupalari + eleme turlari ---
+    "ESPC": "İspanya Kral Kupası", "ITAC": "İtalya Kupası",
+    "FRAC": "Fransa Kupası", "ENGT": "EFL Trophy",
+    "UCLQ": "Şampiyonlar Ligi Elemeleri", "UELQ": "Avrupa Ligi Elemeleri",
+    "USC": "UEFA Süper Kupa", "MEXC": "Meksika Kupası",
+    "USOC": "ABD Open Cup", "ARGC": "Arjantin Kupası",
+    # --- tur 30: alt ligler ---
+    "N2": "Hollanda 1. Ligi", "F2": "Fransa Ligue 2",
+    "E5": "İngiltere National League", "T2": "Türkiye 1. Lig",
+    "I3": "İtalya Serie C", "MYS1": "Malezya Süper Ligi",
+    "SGP1": "Singapur Premier Ligi",
 }
 DIVS.update(SPORTOTO_DIVS)
+
+# Kupa maclari: takim istatistigi ana lig verisinden alinir.
+# Ornek: Espana Kral Kupasi maci -> SP1 + SP2 havuzunda ara.
+KUPA_KAYNAK = {
+    "ESPC": ("SP1", "SP2"),   # Ispanya Kral Kupasi
+    "ITAC": ("I1", "I2"),     # Italya Kupasi
+    "FRAC": ("F1", "F2"),     # Fransa Kupasi
+    "ENGT": ("E0", "E1", "E2", "E3"),   # EFL Trophy
+    "USC":  ("E0", "SP1", "I1", "D1", "F1"),
+    "ARGC": ("ARG1",), "MEXC": ("MEX1",), "USOC": ("USA1",),
+    "UCLQ": ("E0", "SP1", "I1", "D1", "F1", "N1", "P1", "B1"),
+    "UELQ": ("E0", "SP1", "I1", "D1", "F1", "N1", "P1", "B1"),
+    "DFBP": ("D1", "D2"),      # Almanya Kupasi
+    "KNVB": ("N1",),           # Hollanda Kupasi
+    "FAC":  ("E0", "E1", "E2", "E3"),   # FA Cup
+    "LCUP": ("E0", "E1", "E2", "E3"),   # Carabao Cup
+}
+
 BIG5 = {"E0", "SP1", "I1", "D1", "F1"}
 
 # ---------------------------------------------------------------- yardımcılar
@@ -445,8 +474,42 @@ def tum_fikstur(gun_ileri=7, force=False, tarihler=None):
 
 # ---------------------------------------------------------------- istatistik
 
+def _ad_esle(games, name):
+    """Mac havuzunda takimi bul: tam -> alt-dize -> alias (live.isim_eslesir).
+
+    Kupa macinda 'VfB Stuttgart' gelir, lig verisinde 'Stuttgart' yazar.
+    Donen: havuzdaki gercek ad (yoksa None).
+    """
+    n = norm(name)
+    adlar = set()
+    for g in games:
+        adlar.add(g["home"]); adlar.add(g["away"])
+    # 1) tam eslesme
+    for t in adlar:
+        if norm(t) == n:
+            return t
+    # 2) alt-dize (en az 4 karakter)
+    if len(n) >= 4:
+        for t in sorted(adlar, key=len):
+            tn = norm(t)
+            if len(tn) >= 4 and (tn in n or n in tn):
+                return t
+    # 3) alias tablosu
+    try:
+        import live as _lv
+        for t in adlar:
+            if _lv.isim_eslesir(name, t):
+                return t
+    except Exception:
+        pass
+    return None
+
+
 def team_stats(games, name):
     """Bir takımın ev/deplasman ayrık ağırlıklı istatistikleri."""
+    _gercek = _ad_esle(games, name)
+    if _gercek:
+        name = _gercek
     n = norm(name)
     st = {"home": defaultdict(float), "away": defaultdict(float), "n": defaultdict(int)}
     for g in games:
@@ -804,10 +867,46 @@ def _korner_v2_cikti(km):
     )
 
 
+def _havuz_sec(div, data):
+    """Macin div'i icin (oyun havuzu, baz oranlar) dondur.
+
+    Kupa maci (ESPC/ITAC/...) ise ilgili ulkenin ligleri birlestirilir;
+    boylece kupa takimlari ana lig verisinden analiz edilebilir.
+    """
+    gbd = data["games_by_div"]
+    bbd = data["base_by_div"]
+
+    # ONEMLI: yalnizca KUPA maclari birlestirilir. Cekirdek ligler (E0, SP1,
+    # I1, D1, F1...) KENDI havuzunda kalir — aksi hâlde baz oranlar kirlenir
+    # ve tum lig tahminleri bozulur.
+    kaynaklar = KUPA_KAYNAK.get(div) or (div,)
+    kaynaklar = [k for k in kaynaklar if gbd.get(k)]
+
+    if len(kaynaklar) <= 1:
+        k = kaynaklar[0] if kaynaklar else div
+        return gbd.get(k, []), bbd.get(k)
+
+    oyunlar, tabanlar = [], []
+    for k in kaynaklar:
+        g = gbd.get(k) or []
+        b = bbd.get(k)
+        if g and b:
+            oyunlar.extend(g)
+            tabanlar.append((b, len(g)))
+    if not oyunlar:
+        return [], None
+    toplam = sum(n for _, n in tabanlar) or 1
+    base = {}
+    for k in tabanlar[0][0]:
+        parcalar = [(b.get(k), n) for b, n in tabanlar if b.get(k) is not None]
+        if parcalar:
+            base[k] = sum(v * n for v, n in parcalar) / sum(n for _, n in parcalar)
+    return oyunlar, base
+
+
 def analyze_fixture(fx, data):
     div = fx["div"]
-    lg_games = data["games_by_div"].get(div, [])
-    base = data["base_by_div"].get(div)
+    lg_games, base = _havuz_sec(div, data)
     if not base or len(lg_games) < 20:
         return None
 
@@ -1091,10 +1190,16 @@ def news(team, limit=6, query=None, lang="tr"):
 
 
 def fixtures_for(date_str=None, force=False):
-    fx = load_fixtures(force=force)
+    """Fikstur listesi — football-data + ESPN birlesik.
+
+    Onceden yalnizca football-data okunuyordu; bu yuzden ESPN ligleri
+    (kupalar, Hollanda 1. Lig, MLS, Suudi Arabistan...) listede hic
+    gorunmuyordu. Artik tek gun verilirse yalnizca o gun ESPN'e sorulur.
+    """
+    # yalnizca baslamamis maclar istenir -> tum fikstur de ayni kurala uyar
     if date_str:
-        fx = [f for f in fx if f["date"] == date_str]
-    return fx
+        return tum_fikstur(force=force, tarihler=[date_str])
+    return tum_fikstur(force=force)
 
 
 def scan(date_str=None, top=6, min_conf=0):
