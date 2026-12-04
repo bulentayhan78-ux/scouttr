@@ -15,6 +15,7 @@ Hiçbir sayı %100 değildir; bunlar sinyaldir, garanti değil.
 """
 
 import math
+import time
 
 # ---------------------------------------------------------------- lig normali
 # OLÇULMÜŞ DEĞERLER (tur 31). Kaynak: 9.308 maç, football-data 25/26 + 26/27.
@@ -515,10 +516,27 @@ if __name__ == "__main__":
 #  Bu fonksiyon istatistiksiz calisir: "tempo" alanina tahmini bir deger
 #  koyar ve "kaynak" alanina "tahmin" yazar ki UI bunu acikca belirtsin.
 
+# BELLEK/HIZ (tur 41): build_data() 0.25 s suruyor. Her mac icin yeniden
+# cagirilinca 40 mac = 10 s kayip oluyordu (Render'da /api/canli 172 s).
+# Ayni veri tum maclar icin gecerli -> tek seferlik onbellek.
+_VERI_CACHE = {"t": 0.0, "obj": None}
+_VERI_TTL = 120.0          # 2 dakika
+
+
+def _veri(engine_mod):
+    now = time.time()
+    if _VERI_CACHE["obj"] is not None and (now - _VERI_CACHE["t"]) < _VERI_TTL:
+        return _VERI_CACHE["obj"]
+    obj = engine_mod.build_data()
+    _VERI_CACHE["obj"] = obj
+    _VERI_CACHE["t"] = now
+    return obj
+
+
 def _guc(engine_mod, div, home, away):
     """Takim gucu: gecmis mactan hucum/savunma orani. Yoksa (1.0, 1.0)."""
     try:
-        data = engine_mod.build_data()
+        data = _veri(engine_mod)
         lg, base = engine_mod._havuz_sec(div, data)
         if not lg or not base or len(lg) < 20:
             return 1.0, 1.0

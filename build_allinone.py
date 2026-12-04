@@ -151,6 +151,13 @@ def _warm_(derin=False):
                 print("[warm] bugun tarandi", flush=True)
             except Exception as e:
                 print("[warm] tarama hata:", e, flush=True)
+            # CANLI taramayi da isit (tur 41): aksi hâlde ilk acan kisi
+            # 16 saniye bos ekran goruyordu.
+            try:
+                canli_tara(force=True)
+                print("[warm] canli tarandi", flush=True)
+            except Exception as e:
+                print("[warm] canli hata:", e, flush=True)
     except Exception as e:
         print("[warm] hata:", e, flush=True)
     finally:
