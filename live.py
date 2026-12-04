@@ -195,16 +195,19 @@ def _yyyymmdd(dmy):
 
 
 # ---------------------------------------------------------------- scoreboard
-def scoreboard(slug, date_dmy=None):
+def scoreboard(slug, date_dmy=None, timeout=None):
     """Bir ligin belirli günündeki maçlar."""
     ds = _yyyymmdd(date_dmy)
     url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard"
     if ds:
         url += f"?dates={ds}"
-    key = ("sb", slug, ds)
+    key = ("sb", slug, ds, timeout)
 
     def go():
-        d = _get(url)
+        try:
+            d = _get(url, timeout=timeout) if timeout else _get(url)
+        except Exception:
+            return []          # yavas/hatali lig listeyi kilitlemesin
         out = []
         for e in d.get("events", []):
             c = (e.get("competitions") or [{}])[0]
@@ -320,12 +323,29 @@ def scoreboard_guns(ahead=3, behind=1):
         days.append(f"{d.day:02d}/{d.month:02d}/{d.year}")
 
     def go():
+        # PARALEL (tur 42): onceden 79 lig x N gun SERI cagriliyordu.
+        # Render aginda tek bir yavas istek tum listeyi kilitliyordu
+        # (/api/canli 200 saniyede donuyordu). Artik paralel + tek istek
+        # 12 saniye sinirli; yavas lig atlanir, liste yine doner.
+        import concurrent.futures as _cf
+        isler = [(dmy, div, slug) for div, slug in ESPN_SLUG.items() for dmy in days]
         seen = {}
-        for div, slug in ESPN_SLUG.items():
-            for dmy in days:
-                for ev in scoreboard(slug, dmy):
-                    ev["div"] = div
-                    seen[ev["id"]] = ev
+
+        def _bir(a):
+            dmy, div, slug = a
+            try:
+                return div, scoreboard(slug, dmy, timeout=12)
+            except Exception:
+                return div, []
+
+        try:
+            with _cf.ThreadPoolExecutor(max_workers=16) as ex:
+                for div, evs in ex.map(_bir, isler):
+                    for ev in evs:
+                        ev["div"] = div
+                        seen[ev["id"]] = ev
+        except Exception:
+            pass
         return list(seen.values())
 
     return _cached(("all", ahead, behind), go, ttl=_TTL) or []

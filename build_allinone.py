@@ -679,6 +679,50 @@ class Handler(BaseHTTPRequestHandler):
                     simdi=time.time(),
                 ))
                 return
+            if u.path == "/api/hizli-teshis":
+                # HER ADIMI AYRI OLCER: Render aginda nerede donuyoruz?
+                # ?adim=espn|dunya|mackolik|sahadan|tempo|hepsi
+                import datetime as _dt2
+                adim = g("adim", "hepsi")
+                out = {"adim": adim, "olcumler": {}}
+
+                def _olc(ad, fn, sinir=60):
+                    t0 = time.time()
+                    try:
+                        r = fn()
+                        out["olcumler"][ad] = dict(
+                            sure=round(time.time() - t0, 2), ok=True,
+                            sonuc=(len(r) if hasattr(r, "__len__") else r))
+                    except Exception as e:
+                        out["olcumler"][ad] = dict(
+                            sure=round(time.time() - t0, 2), ok=False,
+                            hata=f"{type(e).__name__}: {str(e)[:80]}")
+
+                if adim in ("espn", "hepsi") and live:
+                    _olc("espn_tek_lig", lambda: live.scoreboard("eng.1", None))
+                    _olc("espn_79lig", lambda: [
+                        m for m in live.scoreboard_guns(ahead=0, behind=0)
+                        if m.get("state") == "in"])
+                if adim in ("dunya", "hepsi") and live:
+                    _olc("dunya", lambda: live.dunya_tarama(ofsetler=[-1, 0]))
+                if adim in ("mackolik", "hepsi"):
+                    try:
+                        import mackolik as _m3
+                        _olc("mackolik", lambda: _m3.canli())
+                    except Exception as e:
+                        out["olcumler"]["mackolik"] = dict(ok=False, hata=str(e)[:80])
+                if adim in ("sahadan", "hepsi"):
+                    try:
+                        import sahadan as _s3
+                        _olc("sahadan", lambda: _s3.canli())
+                    except Exception as e:
+                        out["olcumler"]["sahadan"] = dict(ok=False, hata=str(e)[:80])
+                if adim in ("tempo", "hepsi"):
+                    _olc("canli_tara", lambda: canli_tara(force=True))
+                out["toplam_sure"] = round(sum(v.get("sure", 0)
+                                               for v in out["olcumler"].values()), 2)
+                self._json(out)
+                return
             if u.path == "/api/teshis":
                 # NEDEN "0 mac" GORUYORUM? Bu uc her kaynagi tek tek dener
                 # ve ne oldugunu yazar. Onceden sessiz sifir donuyordu.
