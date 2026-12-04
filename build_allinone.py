@@ -378,15 +378,29 @@ def _saat_metni(dk):
     return f"{d2} sa {s2} dk sonra" if s2 else f"{d2} saat sonra"
 
 
-def canli_tara(maks=None):
-    """TUM canli maclari paralel tara, tempo ile birlikte dondur.
+_CANLI_CACHE = {"t": 0, "rows": None, "oyn": 0}
 
-    ONEMLI: canli skor, tempo modulune BAGIMLI DEGILDIR. Tempo modulu
-    yuklenemezse (dosya eksik, hata) skorlar yine gosterilir; yalnizca
-    "P" (gol olasiligi) alani bos kalir. Onceden burada `return [], 0`
-    vardi -> tempo dosyasi eksik olan sunucuda canli mac sayisi 0
-    gorunuyordu (Render'da tam bu oldu).
+
+def canli_tara(maks=None, force=False):
+    """Canli tarama (kilitli + 45 sn onbellekli).
+
+    BELLEK: ayni anda iki tarama = OOM. Kilit + onbellek sart.
     """
+    # 45 saniyelik onbellek: kullanici sayfayi yeniledikce tam tarama yapilmasin
+    if not force and _CANLI_CACHE["rows"] is not None and (time.time() - _CANLI_CACHE["t"]) < 45:
+        return _CANLI_CACHE["rows"], _CANLI_CACHE["oyn"]
+
+    # ONEMLI: canli skor, tempo modulune BAGIMLI DEGILDIR. Tempo modulu
+    # yuklenemezse skorlar yine gosterilir; yalnizca "P" alani bos kalir.
+    with _TARAMA_KILIDI:
+        _r, _o = _canli_tara_govde(maks)
+    _CANLI_CACHE["t"] = time.time()
+    _CANLI_CACHE["rows"] = _r
+    _CANLI_CACHE["oyn"] = _o
+    return _r, _o
+
+
+def _canli_tara_govde(maks=None):
     if not live:
         print("[canli] live modulu yok -> canli skor alinamaz", flush=True)
         return [], 0
@@ -500,15 +514,29 @@ def canli_tur(gonder=True):
     return {"mac": len(rows), "sinyal": len(g), "oynayan": oynayan}
 
 
+# BELLEK KORUMASI (tur 41): Render ucretsiz plan 512 MB. Ayni anda iki
+# canli tarama calisirsa (kullanici istegi + arka plan dongusu) surec OOM
+# ile oluyor -> /api/canli 502. Tek tarama kilidi.
+_TARAMA_KILIDI = threading.Lock()
+
+
 def takip_dongusu():
-    """Arka planda sonsuz dongu."""
-    time.sleep(20)                      # sunucu acilirken bekle
+    """Arka planda periyodik tarama.
+
+    Baslangicta uzun bekler: acilistaki isinma + gunduz taramasi bitsin,
+    sonra baslar. Aksi hâlde uc agir is ust uste biniyordu.
+    """
+    time.sleep(int(os.environ.get("CANLI_TAKIP_BASLANGIC", "180")))
     while True:
         try:
-            canli_tur(gonder=True)
+            if _TARAMA_KILIDI.acquire(blocking=False):
+                try:
+                    canli_tur(gonder=True)
+                finally:
+                    _TARAMA_KILIDI.release()
         except Exception as e:
             _takip_durum["hata"] = str(e)
-        time.sleep(max(60, TAKIP_ARALIK))
+        time.sleep(max(120, TAKIP_ARALIK))
 
 
 CTYPE = {
