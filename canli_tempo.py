@@ -187,30 +187,36 @@ def tempo_hesapla(mac):
     #  gol olasiligina (p_gol) ve kalan dakikaya baglidir; tempo aciklayicidir.
     pg = p_gol * 100.0
 
-    # KARAR: tempoya bagli. P(gol) tek basina yaniltici — 10. dakikada her mac
-    # yuksek cikar. Bu yuzden sinyal TEMPO + beklenen ek gol (λ) ile verilir.
+    # --- KARAR: YAKIN VADE (onumuzdeki 15 dk), tempoya TEK BASINA bakilmaz.
+    #  ESKI HATA (tur 38): sinyal ham tempoya bakiyordu. 3. dakikada tek korner
+    #  = tempo 0.59 -> "GOL ZOR" derken gol olasiligi %79.7 cikiyordu; kart
+    #  kendisiyle celisiyordu. Artik iki mod da ayni karar mantigini kullaniyor:
+    #  p_15 (yakin vade) + erken mac korumasi. Tempo yalnizca aciklayici.
+    lam_15 = lam_kalan_hesapla(min(89, dk + 15), 1.0, hs, as_, kirmizi)
+    lam_15 = max(0.0, lam_15 - lam_kalan) if lam_15 > lam_kalan else lam_kalan * (15.0 / max(1, kalan))
+    lam_15 = max(0.02, min(lam_kalan, lam_15)) * max(0.25, min(3.0, tempo))
+    p_15o = (1.0 - math.exp(-lam_15)) * 100.0
+
     if kalan <= 8:
         sinyal, seviye, renk = "MAÇ BİTİYOR", "normal", "dim"
         yorum = "Kalan dakika yok denecek kadar az; gol ihtimali düşük."
-    elif tempo >= 1.30 and lam_kalan >= 0.60:
-        sinyal, seviye, renk = "GOL SİNYALİ", "yuksek", "acc"
-        yorum = (f"Tempo {tempo:.2f}× — normalin üstünde ve "
-                 f"{kalan} dakika kaldı. Gol beklentisi {lam_kalan:.2f}.")
-    elif tempo >= 1.12 and lam_kalan >= 0.45:
-        sinyal, seviye, renk = "TEMPO YUKARI", "orta", "warn"
-        yorum = "Tempo normalin üzerinde, gol gelebilir."
-    elif tempo >= 1.30:
-        sinyal, seviye, renk = "TEMPO VAR · VAKİT YOK", "normal", "dim"
-        yorum = "Maç hızlı ama kalan dakika azaldı; gol ihtimali sınırlı."
-    elif tempo <= 0.78:
-        sinyal, seviye, renk = "GOL ZOR", "dusuk", "bad"
-        yorum = "Tempo normalin altında, üretim yetersiz."
-    elif tempo >= 0.95:
+    elif dk < 10:
+        sinyal, seviye, renk = "MAÇ YENİ BAŞLADI", "normal", "dim"
+        yorum = (f"Henüz erken; tempo {tempo:.2f}× ölçüldü ama 10. dakikadan "
+                 "önce sinyal verilmez.")
+    elif p_15o >= 55:
+        sinyal, seviye, renk = "GOL YAKIN", "yuksek", "acc"
+        yorum = (f"Önümüzdeki 15 dakikada gol olasılığı %{p_15o:.0f}. "
+                 f"Tempo {tempo:.2f}×, kalan {kalan} dakika.")
+    elif p_15o >= 42:
+        sinyal, seviye, renk = "GOL OLABİLİR", "orta", "warn"
+        yorum = f"Önümüzdeki 15 dakikada gol olasılığı %{p_15o:.0f}. Tempo {tempo:.2f}×."
+    elif p_15o >= 28:
         sinyal, seviye, renk = "NORMAL", "normal", "dim"
-        yorum = "Tempo normal seviyede."
+        yorum = f"Gol beklentisi olağan (15 dk %{p_15o:.0f}). Tempo {tempo:.2f}×."
     else:
-        sinyal, seviye, renk = "SAKİN", "normal", "dim"
-        yorum = "Maç sakin, tempo ortalamanın altında."
+        sinyal, seviye, renk = "GOL ZOR", "dusuk", "bad"
+        yorum = f"Yakın vadede gol beklentisi düşük (15 dk %{p_15o:.0f}). Tempo {tempo:.2f}×."
 
     # --- 6) kim atar (hakimiyet + şut payı)
     h_ik = _f(hak.get("ev"), 50.0)
@@ -255,6 +261,9 @@ def tempo_hesapla(mac):
         yorum=yorum,
         ev_pay=round(h_pay, 1),
         dep_pay=round(100 - h_pay, 1),
+        p_15=round(p_15o, 1),
+        lam_15=round(lam_15, 2),
+        guc_gercek=True,
     )
 
 
@@ -451,3 +460,241 @@ if __name__ == "__main__":
             print(f"     tempo {t['tempo']} | λ {t['lam_kalan']} | P(gol) %{t['p_gol']} | {t['sinyal']}")
         else:
             print("     hesaplanamadı")
+
+
+# ============================================================ TAHMIN (istatistiksiz)
+#  SORUN (tur 37): Mackolik/Sahadan maclarinda mac ici istatistik (sut, korner,
+#  hakimiyet) YOK. Bu yuzden tempo_hesapla() None donuyor ve kart hic
+#  cizilmiyordu -> kullanici "yuzde goremiyorum" dedi. Oysa skor + dakika +
+#  takim gucu ile de anlamli olasilik uretilebilir.
+#
+#  Bu fonksiyon istatistiksiz calisir: "tempo" alanina tahmini bir deger
+#  koyar ve "kaynak" alanina "tahmin" yazar ki UI bunu acikca belirtsin.
+
+def _guc(engine_mod, div, home, away):
+    """Takim gucu: gecmis mactan hucum/savunma orani. Yoksa (1.0, 1.0)."""
+    try:
+        data = engine_mod.build_data()
+        lg, base = engine_mod._havuz_sec(div, data)
+        if not lg or not base or len(lg) < 20:
+            return 1.0, 1.0
+        hs = engine_mod.team_stats(lg, home)
+        as_ = engine_mod.team_stats(lg, away)
+        nh = hs["n"]["home"]
+        na = as_["n"]["away"]
+        if nh + na < 4:
+            return 1.0, 1.0
+        per = engine_mod.per
+        shrink = engine_mod.shrink
+        h_gf = shrink(per(hs, "home", "gf"), base["hg"], nh)
+        a_ga = shrink(per(as_, "away", "ga"), base["hg"], na)
+        a_gf = shrink(per(as_, "away", "gf"), base["ag"], na)
+        h_ga = shrink(per(hs, "home", "ga"), base["ag"], nh)
+        gh = (h_gf / base["hg"]) * (a_ga / base["hg"])
+        ga = (a_gf / base["ag"]) * (h_ga / base["ag"])
+        return max(0.45, min(2.2, gh)), max(0.45, min(2.2, ga))
+    except Exception:
+        return 1.0, 1.0
+
+
+def tahmin_hesapla(mac, engine_mod=None):
+    """Istatistik OLMADAN canli tahmin.
+
+    Girdi : mac sozlugu (skor, dakika, div, home, away)
+    Cikti : tempo_hesapla() ile ayni sekilde bir sozluk, ama
+            kaynak="tahmin" ve tempo_grup=None (tempo iddiasi yok).
+
+    Neden boyle: tempo olcmek icin sut/korner sart. Olcum yoksa tempo
+    UYDURULMAZ; bunun yerine gol beklentisi skor + dakika + takim gucuyle
+    hesaplanir ve "tahmin" olarak isaretlenir.
+    """
+    dk = dakika_oku(mac)
+    if dk is None:
+        return None
+    kalan = max(0, 90 - dk)
+    if kalan <= 0:
+        return None
+
+    hs = _f(mac.get("home_score"))
+    as_ = _f(mac.get("away_score"))
+    g_top = hs + as_
+
+    # takim gucu (varsa) — yoksa 1.0 = lig ortalamasi
+    gh_ = ga_ = 1.0
+    if engine_mod is not None:
+        try:
+            gh_, ga_ = _guc(engine_mod, mac.get("div") or "", mac.get("home") or "",
+                            mac.get("away") or "")
+        except Exception:
+            gh_ = ga_ = 1.0
+
+    # gol beklentisi: taban hiz × iki takimin birlesik gucu
+    lam = lam_kalan_hesapla(dk, 1.0, hs, as_, 0)
+    guc_top = (gh_ + ga_) / 2.0
+    lam = max(0.05, min(4.5, lam * max(0.55, min(1.8, guc_top))))
+
+    p_gol = 1.0 - math.exp(-lam)
+
+    # kalan golleri takimlara paylastir (guc oranina gore)
+    pay_h = gh_ / (gh_ + ga_) if (gh_ + ga_) > 0 else 0.5
+    pay_h = max(0.20, min(0.80, pay_h))
+    lam_h = lam * pay_h
+    lam_a = lam * (1.0 - pay_h)
+
+    # skor durumu: onde olan takim daha az risk alir (ampirik)
+    fark = abs(int(hs) - int(as_))
+    if fark >= 2:
+        lam_h *= 0.90
+        lam_a *= 0.90
+
+    # --- mac sonucu olasiligi (Poisson, kalan goller eklenerek)
+    def pois(k, l):
+        try:
+            return math.exp(-l) * (l ** k) / math.factorial(k)
+        except Exception:
+            return 0.0
+
+    p_ev = p_dep = p_ber = 0.0
+    for i in range(6):
+        for j in range(6):
+            o = pois(i, lam_h) * pois(j, lam_a)
+            fe, fa = int(hs) + i, int(as_) + j
+            if fe > fa:
+                p_ev += o
+            elif fe == fa:
+                p_ber += o
+            else:
+                p_dep += o
+    tot = p_ev + p_ber + p_dep
+    if tot > 0:
+        p_ev, p_ber, p_dep = p_ev / tot * 100, p_ber / tot * 100, p_dep / tot * 100
+    else:
+        p_ev = p_ber = p_dep = 33.3
+
+    # --- ONUMUZDEKI 15 DAKIKADA GOL
+    #  "Macin kalaninda gol" 1. dakikada zaten %93 cikar — dogru ama ise
+    #  yaramaz. Bahis/karar icin anlamli olan YAKIN vadeli olasiliktir.
+    lam_15 = lam_kalan_hesapla(min(89, dk + 15), 1.0, hs, as_, 0)
+    lam_15 = max(0.0, lam_15 - lam) if lam_15 > lam else lam * (15.0 / max(1, kalan))
+    lam_15 = max(0.02, min(lam, lam_15))
+    p_15 = (1.0 - math.exp(-lam_15)) * 100.0
+
+    # --- sinyal: YAKIN VADE (15 dk) uzerinden
+    pg = p_gol * 100.0
+    if kalan <= 8:
+        sinyal, seviye, renk = "MAÇ BİTİYOR", "normal", "dim"
+        yorum = "Kalan dakika yok denecek kadar az."
+    elif dk < 10:
+        sinyal, seviye, renk = "MAÇ YENİ BAŞLADI", "normal", "dim"
+        yorum = "Henüz erken; 10. dakikadan sonra sinyal verilir."
+    elif p_15 >= 55:
+        sinyal, seviye, renk = "GOL YAKIN", "yuksek", "acc"
+        yorum = (f"Önümüzdeki 15 dakikada gol olasılığı %{p_15:.0f}. "
+                 f"Maçın kalanında {lam:.2f} gol bekleniyor.")
+    elif p_15 >= 42:
+        sinyal, seviye, renk = "GOL OLABİLİR", "orta", "warn"
+        yorum = f"Önümüzdeki 15 dakikada gol olasılığı %{p_15:.0f}."
+    elif p_15 >= 28:
+        sinyal, seviye, renk = "NORMAL", "normal", "dim"
+        yorum = "Gol beklentisi olağan seviyede."
+    else:
+        sinyal, seviye, renk = "GOL ZOR", "dusuk", "bad"
+        yorum = "Yakın vadede gol beklentisi düşük."
+
+    return dict(
+        dakika=dk, kalan=kalan,
+        tempo=None,                      # OLCULMEDI - uydurmuyoruz
+        tempo_grup=None,
+        bilesen=None,
+        skor_carpan=1.0,
+        skor_not="Skor + dakika + takım gücüne dayalı tahmin (maç içi istatistik yok)",
+        gol=dict(ev=int(hs), dep=int(as_), toplam=int(g_top)),
+        sut=None, isabetli=None, korner=None, kirmizi=0,
+        hakimiyet=dict(ev=round(pay_h * 100, 1), dep=round((1 - pay_h) * 100, 1)),
+        lam_kalan=round(lam, 2),
+        tahmini_final=round(g_top + lam, 1),
+        p_gol=round(p_gol * 100, 1),
+        p_baz=round((1.0 - math.exp(-lam_kalan_hesapla(dk, 1.0, hs, as_, 0))) * 100, 1),
+        gol_hiz=round(gol_hizi(dk) * 90.0, 2),
+        yari=("1. yarı" if dk <= 45 else "2. yarı"),
+        p_fark=0.0,
+        sinyal=sinyal, seviye=seviye, renk=renk, yorum=yorum,
+        # --- YENI: kim kazanir
+        p_ev=round(p_ev, 1),
+        p_ber=round(p_ber, 1),
+        p_dep=round(p_dep, 1),
+        lam_ev=round(lam_h, 2),
+        lam_dep=round(lam_a, 2),
+        guc_ev=round(gh_, 2),
+        guc_dep=round(ga_, 2),
+        ev_pay=round(pay_h * 100, 1),
+        dep_pay=round((1 - pay_h) * 100, 1),
+        kaynak="tahmin",
+        p_15=round(p_15, 1),
+        lam_15=round(lam_15, 2),
+        # guc verisi gercek mi? 1.00 = ligde gecmis veri YOK, ortalama kullanildi
+        guc_gercek=(abs(gh_ - 1.0) > 0.02 or abs(ga_ - 1.0) > 0.02),
+    )
+
+
+def karma_hesapla(mac, engine_mod=None):
+    """Once olcum (tempo), olmazsa tahmin. Tek giris noktasi.
+
+    Donen sozlukte 'kaynak' alani:
+      "olcum"   -> mac ici istatistik var, tempo gercekten olculdu
+      "tahmin"  -> istatistik yok, skor+dakika+takim gucu ile tahmin
+    """
+    t = tempo_hesapla(mac)
+    if t:
+        t["kaynak"] = "olcum"
+        # olcumde de mac sonucu olasiligi hesapla (kim kazanir)
+        try:
+            ek = _sonuc_olasiligi(mac, t, engine_mod)
+            t.update(ek)
+        except Exception:
+            pass
+        return t
+    return tahmin_hesapla(mac, engine_mod)
+
+
+def _sonuc_olasiligi(mac, t, engine_mod=None):
+    """Olculmus tempo ile mac sonucu dagilimi."""
+    dk = t["dakika"]
+    kalan = t["kalan"]
+    hs = int(_f(mac.get("home_score")))
+    as_ = int(_f(mac.get("away_score")))
+    lam = t["lam_kalan"]
+    # kalan golleri sut payina gore bol
+    ev_pay = (t.get("hakimiyet") or {}).get("ev") or 50.0
+    pay_h = max(0.20, min(0.80, ev_pay / 100.0))
+    lam_h, lam_a = lam * pay_h, lam * (1 - pay_h)
+    # onde olan takim hafif geri cekilir
+    fark = hs - as_
+    if fark >= 2:
+        lam_h *= 0.92
+        lam_a *= 0.92
+    elif fark <= -2:
+        lam_h *= 0.92
+        lam_a *= 0.92
+
+    def pois(k, l):
+        return math.exp(-l) * (l ** k) / math.factorial(k)
+
+    p_ev = p_dep = p_ber = 0.0
+    for i in range(6):
+        for j in range(6):
+            o = pois(i, lam_h) * pois(j, lam_a)
+            fe, fa = hs + i, as_ + j
+            if fe > fa:
+                p_ev += o
+            elif fe == fa:
+                p_ber += o
+            else:
+                p_dep += o
+    tot = p_ev + p_ber + p_dep
+    if tot > 0:
+        p_ev, p_ber, p_dep = p_ev / tot * 100, p_ber / tot * 100, p_dep / tot * 100
+    return dict(
+        p_ev=round(p_ev, 1), p_ber=round(p_ber, 1), p_dep=round(p_dep, 1),
+        lam_ev=round(lam_h, 2), lam_dep=round(lam_a, 2),
+    )
