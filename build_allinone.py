@@ -399,11 +399,20 @@ def canli_tara(maks=None, force=False):
 
     # ONEMLI: canli skor, tempo modulune BAGIMLI DEGILDIR. Tempo modulu
     # yuklenemezse skorlar yine gosterilir; yalnizca "P" alani bos kalir.
-    with _TARAMA_KILIDI:
+    # Kilidi en fazla 45 sn bekle. Baskasi tarama yapiyorsa BAYAT veriyi
+    # don ve hemen cik: bir istek asla sonsuza kadar asili kalmamali.
+    if not _TARAMA_KILIDI.acquire(timeout=45):
+        if _CANLI_CACHE["rows"] is not None:
+            return _CANLI_CACHE["rows"], _CANLI_CACHE["oyn"]
+        return [], 0
+    try:
         _r, _o = _canli_tara_govde(maks)
-    _CANLI_CACHE["t"] = time.time()
-    _CANLI_CACHE["rows"] = _r
-    _CANLI_CACHE["oyn"] = _o
+    finally:
+        _TARAMA_KILIDI.release()
+    if _r:
+        _CANLI_CACHE["t"] = time.time()
+        _CANLI_CACHE["rows"] = _r
+        _CANLI_CACHE["oyn"] = _o
     return _r, _o
 
 
@@ -536,11 +545,10 @@ def takip_dongusu():
     time.sleep(int(os.environ.get("CANLI_TAKIP_BASLANGIC", "180")))
     while True:
         try:
-            if _TARAMA_KILIDI.acquire(blocking=False):
-                try:
-                    canli_tur(gonder=True)
-                finally:
-                    _TARAMA_KILIDI.release()
+            # KILIT BURADA ALINMAZ. canli_tur -> canli_tara kilidi kendi alir.
+            # (tur 43: disarida da alinca Lock yeniden girilemedigi icin
+            #  kendini kilitliyordu -> tum /api/canli istekleri donuyordu.)
+            canli_tur(gonder=True)
         except Exception as e:
             _takip_durum["hata"] = str(e)
         time.sleep(max(120, TAKIP_ARALIK))
