@@ -75,8 +75,10 @@ def lam_kalan_hesapla(dk, tempo=1.0, hs=0, as_=0, kirmizi=0):
     # UZATMA (kupa maclari): 90-120 arasi. Gol hizi 2. yari ile ayni kabul
     # edilir (~3.12 gol/90dk). Onceden dk 90'a kirpiliyordu -> 120. dakikada
     # kalan 0 cikip tum yuzdeler bos donuyordu.
-    if dk > 90:
-        lam_uz = GOL_HIZ_2Y * (120 - dk) * _skor_carpan_olculen(90, hs, as_)
+    if dk >= 90:
+        # 90' dahil: mac "in" ama 90 tamamlanmis -> uzatma payi birak.
+        # Aksi halde kalan=0 olup tum yuzdeler bos donuyordu (canlida goruldu).
+        lam_uz = GOL_HIZ_2Y * max(1, 120 - dk) * _skor_carpan_olculen(90, hs, as_)
         return max(0.01, min(4.5, lam_uz))
     lam = 0.0
     if dk < 45:
@@ -209,7 +211,8 @@ def tempo_hesapla(mac):
         skor_not += f" · {int(kirmizi)} kırmızı kart"
 
     # --- 3) kalan dakika
-    _bitis = 120 if dk > 90 else 90
+    # 90' tamamlanmis ama state hala "in" -> uzatma payi (tur 42)
+    _bitis = 120 if dk >= 90 else 90
     kalan = max(0, _bitis - dk)
     if kalan <= 0:
         return None
@@ -573,7 +576,8 @@ def tahmin_hesapla(mac, engine_mod=None):
     dk = dakika_oku(mac)
     if dk is None:
         return None
-    _bitis = 120 if dk > 90 else 90
+    # 90' tamamlanmis ama state hala "in" -> uzatma payi (tur 42)
+    _bitis = 120 if dk >= 90 else 90
     kalan = max(0, _bitis - dk)
     if kalan <= 0:
         return None
