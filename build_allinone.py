@@ -399,12 +399,18 @@ def canli_tara(maks=None, force=False):
 
     # ONEMLI: canli skor, tempo modulune BAGIMLI DEGILDIR. Tempo modulu
     # yuklenemezse skorlar yine gosterilir; yalnizca "P" alani bos kalir.
-    # Kilidi en fazla 45 sn bekle. Baskasi tarama yapiyorsa BAYAT veriyi
-    # don ve hemen cik: bir istek asla sonsuza kadar asili kalmamali.
-    if not _TARAMA_KILIDI.acquire(timeout=45):
+    # Arka plan taramasi surerken kullaniciyi bekletme: 12 sn sonra
+    # elimizdeki (bayat) veriyi don. 70 sn beklemekten iyidir.
+    if not _TARAMA_KILIDI.acquire(timeout=12):
         if _CANLI_CACHE["rows"] is not None:
             return _CANLI_CACHE["rows"], _CANLI_CACHE["oyn"]
-        return [], 0
+        # hic veri yoksa (soguk acilis) tarama bitene kadar bekle
+        _TARAMA_KILIDI.acquire()
+        try:
+            _r, _o = _canli_tara_govde(maks)
+        finally:
+            _TARAMA_KILIDI.release()
+        return _r, _o
     try:
         _r, _o = _canli_tara_govde(maks)
     finally:
