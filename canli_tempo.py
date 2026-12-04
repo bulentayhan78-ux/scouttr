@@ -95,6 +95,29 @@ def lam_kalan_hesapla(dk, tempo=1.0, hs=0, as_=0, kirmizi=0):
     return max(0.01, min(4.5, lam))
 
 
+def _saatten_dakika(mac):
+    """Baslama saatinden gecen dakika (TSI). Saat yoksa None."""
+    try:
+        import datetime as _d
+        hm = str(mac.get("time") or "").strip()
+        if ":" not in hm:
+            return None
+        hh, mm = hm.split(":")[:2]
+        bas = _d.datetime.strptime(f"{int(hh):02d}:{int(mm):02d}", "%H:%M")
+        simdi = _d.datetime.now()
+        dk = (simdi - simdi.replace(hour=bas.hour, minute=bas.minute,
+                                    second=0, microsecond=0)).total_seconds() / 60.0
+        dk = int(dk)
+        # devre arasi (15 dk) dusulur; makul aralik disindaysa guvenmeyiz
+        if dk > 45:
+            dk -= 15
+        if dk <= 0 or dk > 120:
+            return None
+        return dk
+    except Exception:
+        return None
+
+
 def dakika_oku(mac):
     """'59'' / '60' / '90+3'' -> dakika (int). Bulunamazsa None."""
     clk = str(mac.get("clock") or "").strip().replace("'", "")
@@ -103,7 +126,13 @@ def dakika_oku(mac):
         clk = str(mac.get("detail") or "").strip().replace("'", "")
     clk = clk.replace("+", " ").split()
     if not clk:
-        return None
+        # CLOCK YOK (tur 42): bazi kaynaklar (Mackolik) state="in" verip
+        # dakikayi bos birakiyor. Baslama saatinden turet — UYDURMA DEGIL,
+        # mac gercekten basladi, sadece dakika bildirilmemis.
+        d = _saatten_dakika(mac)
+        if d:
+            mac["dakika_tahmini"] = True     # arayuzde "~" ile gosterilir
+        return d
     try:
         d = int(clk[0])
     except ValueError:
