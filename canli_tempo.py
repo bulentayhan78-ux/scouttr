@@ -70,7 +70,13 @@ def lam_kalan_hesapla(dk, tempo=1.0, hs=0, as_=0, kirmizi=0):
 
     dakika 45'i geçiyorsa 1. ve 2. yarı ayrı ayrı toplanır.
     """
-    dk = max(0, min(90, int(dk)))
+    dk = max(0, min(120, int(dk)))
+    # UZATMA (kupa maclari): 90-120 arasi. Gol hizi 2. yari ile ayni kabul
+    # edilir (~3.12 gol/90dk). Onceden dk 90'a kirpiliyordu -> 120. dakikada
+    # kalan 0 cikip tum yuzdeler bos donuyordu.
+    if dk > 90:
+        lam_uz = GOL_HIZ_2Y * (120 - dk) * _skor_carpan_olculen(90, hs, as_)
+        return max(0.01, min(4.5, lam_uz))
     lam = 0.0
     if dk < 45:
         lam += GOL_HIZ_1Y * (45 - dk) * 1.0
@@ -101,9 +107,46 @@ def dakika_oku(mac):
         return None
     if d <= 0:
         return None
-    if d > 90:
-        d = 90
+    # UZATMA: 90-120 arasi gercek dakikadir, kirpilmaz. Onceden 90'a
+    # kirpiliyordu -> 120. dakikada "kalan 0" -> tum yuzdeler bos donuyordu.
+    if d > 120:
+        d = 120
     return d
+
+
+def _sinirla3(p_ev, p_ber, p_dep):
+    """Olasiliklari %1 - %97 araligina sikistir, toplami 100'e geri getir.
+
+    NEDEN: 76. dakikada 4-0 onde olan takim icin ham Poisson %99.99 verir.
+    Ekranda "%100" yazmak KESINLIK iddiasidir — yasak. Ust sinir %97.
+    """
+    p_ev = max(1.0, min(97.0, p_ev))
+    p_ber = max(1.0, min(97.0, p_ber))
+    p_dep = max(1.0, min(97.0, p_dep))
+    t = p_ev + p_ber + p_dep
+    if t <= 0:
+        return 33.3, 33.3, 33.3
+    # toplami 100'e normalize et, sonra tekrar sinirla (iki tur yeter)
+    for _ in range(2):
+        p_ev, p_ber, p_dep = p_ev / t * 100, p_ber / t * 100, p_dep / t * 100
+        p_ev = max(1.0, min(97.0, p_ev))
+        p_ber = max(1.0, min(97.0, p_ber))
+        p_dep = max(1.0, min(97.0, p_dep))
+        t = p_ev + p_ber + p_dep
+        if t <= 0:
+            return 33.3, 33.3, 33.3
+    return p_ev, p_ber, p_dep
+
+
+def _toplam_dakika(mac):
+    """Macin normal suresi: lig maci 90, uzatma varsa 120."""
+    dk = dakika_oku(mac)
+    if dk is None:
+        return None, None
+    # 90'dan buyuk dakika = uzatma (kupa maclari)
+    if dk > 90:
+        return dk, 120
+    return dk, 90
 
 
 def tempo_hesapla(mac):
@@ -165,7 +208,8 @@ def tempo_hesapla(mac):
         skor_not += f" · {int(kirmizi)} kırmızı kart"
 
     # --- 3) kalan dakika
-    kalan = max(0, 90 - dk)
+    _bitis = 120 if dk > 90 else 90
+    kalan = max(0, _bitis - dk)
     if kalan <= 0:
         return None
 
@@ -192,7 +236,7 @@ def tempo_hesapla(mac):
     #  = tempo 0.59 -> "GOL ZOR" derken gol olasiligi %79.7 cikiyordu; kart
     #  kendisiyle celisiyordu. Artik iki mod da ayni karar mantigini kullaniyor:
     #  p_15 (yakin vade) + erken mac korumasi. Tempo yalnizca aciklayici.
-    lam_15 = lam_kalan_hesapla(min(89, dk + 15), 1.0, hs, as_, kirmizi)
+    lam_15 = lam_kalan_hesapla(min(_bitis - 1, dk + 15), 1.0, hs, as_, kirmizi)
     lam_15 = max(0.0, lam_15 - lam_kalan) if lam_15 > lam_kalan else lam_kalan * (15.0 / max(1, kalan))
     lam_15 = max(0.02, min(lam_kalan, lam_15)) * max(0.25, min(3.0, tempo))
     p_15o = (1.0 - math.exp(-lam_15)) * 100.0
@@ -253,7 +297,7 @@ def tempo_hesapla(mac):
         p_gol=round(p_gol * 100, 1),
         p_baz=round(p_baz * 100, 1),
         gol_hiz=round(gol_hizi(dk) * 90.0, 2),   # bu yarının 90 dk'lik gol hızı
-        yari=("1. yarı" if dk <= 45 else "2. yarı"),
+        yari=("1. yarı" if dk <= 45 else ("uzatma" if dk > 90 else "2. yarı")),
         p_fark=round(p_fark, 1),
         sinyal=sinyal,
         seviye=seviye,
@@ -511,7 +555,8 @@ def tahmin_hesapla(mac, engine_mod=None):
     dk = dakika_oku(mac)
     if dk is None:
         return None
-    kalan = max(0, 90 - dk)
+    _bitis = 120 if dk > 90 else 90
+    kalan = max(0, _bitis - dk)
     if kalan <= 0:
         return None
 
@@ -570,11 +615,14 @@ def tahmin_hesapla(mac, engine_mod=None):
         p_ev, p_ber, p_dep = p_ev / tot * 100, p_ber / tot * 100, p_dep / tot * 100
     else:
         p_ev = p_ber = p_dep = 33.3
+    # KURAL: asla %100 veya %0 denmez. 4-0 onde olan takim icin "kazanir"
+    # demek yanlis olur — mac bitmedi. Ust sinir %97, alt sinir %1.
+    p_ev, p_ber, p_dep = _sinirla3(p_ev, p_ber, p_dep)
 
     # --- ONUMUZDEKI 15 DAKIKADA GOL
     #  "Macin kalaninda gol" 1. dakikada zaten %93 cikar — dogru ama ise
     #  yaramaz. Bahis/karar icin anlamli olan YAKIN vadeli olasiliktir.
-    lam_15 = lam_kalan_hesapla(min(89, dk + 15), 1.0, hs, as_, 0)
+    lam_15 = lam_kalan_hesapla(min(_bitis - 1, dk + 15), 1.0, hs, as_, 0)
     lam_15 = max(0.0, lam_15 - lam) if lam_15 > lam else lam * (15.0 / max(1, kalan))
     lam_15 = max(0.02, min(lam, lam_15))
     p_15 = (1.0 - math.exp(-lam_15)) * 100.0
@@ -616,7 +664,7 @@ def tahmin_hesapla(mac, engine_mod=None):
         p_gol=round(p_gol * 100, 1),
         p_baz=round((1.0 - math.exp(-lam_kalan_hesapla(dk, 1.0, hs, as_, 0))) * 100, 1),
         gol_hiz=round(gol_hizi(dk) * 90.0, 2),
-        yari=("1. yarı" if dk <= 45 else "2. yarı"),
+        yari=("1. yarı" if dk <= 45 else ("uzatma" if dk > 90 else "2. yarı")),
         p_fark=0.0,
         sinyal=sinyal, seviye=seviye, renk=renk, yorum=yorum,
         # --- YENI: kim kazanir
@@ -694,6 +742,7 @@ def _sonuc_olasiligi(mac, t, engine_mod=None):
     tot = p_ev + p_ber + p_dep
     if tot > 0:
         p_ev, p_ber, p_dep = p_ev / tot * 100, p_ber / tot * 100, p_dep / tot * 100
+    p_ev, p_ber, p_dep = _sinirla3(p_ev, p_ber, p_dep)
     return dict(
         p_ev=round(p_ev, 1), p_ber=round(p_ber, 1), p_dep=round(p_dep, 1),
         lam_ev=round(lam_h, 2), lam_dep=round(lam_a, 2),
