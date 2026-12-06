@@ -582,13 +582,18 @@ def basari_ozet():
 def sirala(rows):
     """Gol baskisina gore yuksekten dusuge (prompt 11).
 
-    ONCE olcumlu maclar, SONRA tahmin maclar (kullanici tercihi).
+    SAF yuzde sirasi: %92 her zaman %48'in ustunde. Olcum/tahmin yalnizca
+    etikettir, siralama kriteri DEGILDIR. Dakikasi bilinmeyenler en sonda.
     """
     def anahtar(r):
+        # SAF YUZDE SIRASI (tur 45): en yuksek puan her zaman en ustte.
+        # ONCEDEN once "olcum" grubu geliyordu; bu yuzden %40'lik bir
+        # olcumlu mac, %70'lik tahminli macin ustune cikabiliyordu.
+        # Artik olcum/tahmin yalnizca ETIKET, siralama kriteri degil.
         b = r.get("baski") or {}
         if b.get("dakika_yok"):
-            return (-1, 0)
-        return (1 if b.get("olcum_var") else 0, b.get("puan") or 0)
+            return (-1.0,)
+        return (float(b.get("puan") or 0.0),)
 
     return sorted(rows, key=anahtar, reverse=True)
 
