@@ -745,13 +745,35 @@ def karma_hesapla(mac, engine_mod=None):
     """
     t = tempo_hesapla(mac)
     if t:
-        t["kaynak"] = "olcum"
-        # olcumde de mac sonucu olasiligi hesapla (kim kazanir)
+        # DIKKAT (tur 44): tempo_hesapla istatistik olmadan da sonuc
+        # dondurebiliyor (BAZ oranlariyla). O durumda "olcum" demek
+        # YANLIS — tahmini olcum gibi etiketlemek olur.
+        # Gercek olcum yalnizca mac ici istatistik VARSA.
+        sut = mac.get("sut") or {}
         try:
-            ek = _sonuc_olasiligi(mac, t, engine_mod)
-            t.update(ek)
-        except Exception:
-            pass
+            _s = float((sut.get("ev") or 0)) + float((sut.get("dep") or 0))
+        except (TypeError, ValueError):
+            _s = 0.0
+        gercek_olcum = _s > 0
+        t["kaynak"] = "olcum" if gercek_olcum else "tahmin"
+        if gercek_olcum:
+            # olcumde de mac sonucu olasiligi hesapla (kim kazanir)
+            try:
+                ek = _sonuc_olasiligi(mac, t, engine_mod)
+                t.update(ek)
+            except Exception:
+                pass
+        else:
+            # istatistiksiz: olasilik motoru tahmin_hesapla'da
+            try:
+                tah = tahmin_hesapla(mac, engine_mod)
+                if tah:
+                    for _k in ("p_ev", "p_ber", "p_dep", "p_15", "p_gol"):
+                        if tah.get(_k) is not None:
+                            t[_k] = tah[_k]
+                    t["kaynak"] = "tahmin"
+            except Exception:
+                pass
         return t
     return tahmin_hesapla(mac, engine_mod)
 

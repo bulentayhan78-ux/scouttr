@@ -22,6 +22,9 @@ def collect():
     dp = os.path.join(STATIC, "dogrulama.html")
     if os.path.exists(dp):
         out["dogrulama.html"] = b64(dp)
+    bp = os.path.join(STATIC, "baski.html")
+    if os.path.exists(bp):
+        out["baski.html"] = b64(bp)
     out["manifest.json"] = b64(os.path.join(STATIC, "manifest.json"))
     out["sw.js"] = b64(os.path.join(STATIC, "sw.js"))
     ic = os.path.join(STATIC, "icons")
@@ -85,6 +88,12 @@ try:
 except Exception:
     canli_tempo = None
 
+# GOL BASKISI MOTORU (tur 44): 0-100 baski puani, siralama, sinyal takibi.
+try:
+    import baski as baski_motoru
+except Exception:
+    baski_motoru = None
+
 
 # ============================================================ GOMULU VARLIKLAR
 _EMBEDDED = __EMBEDDED__
@@ -107,8 +116,8 @@ def _modul_durumu():
     import importlib
     out = {}
     for ad in ("engine", "squads", "live", "canli_tempo", "mackolik",
-               "sahadan", "banko", "dogrulama", "apifootball", "push",
-               "telegram_bot"):
+               "sahadan", "baski", "banko", "dogrulama",
+               "apifootball", "push", "telegram_bot"):
         try:
             importlib.import_module(ad)
             out[ad] = True
@@ -303,9 +312,24 @@ def _satir_hesapla(m):
         row["tempo"] = None
         if canli_tempo:
             try:
-                row["tempo"] = canli_tempo.tahmin_hesapla(row, engine)
+                # DIKKAT (tur 44): burada tahmin_hesapla DEGIL karma_hesapla
+                # kullanilir. tahmin_hesapla "kaynak" alani uretmiyor ve
+                # baski motoru kaynak=="olcum" kontrolu yapiyor.
+                if hasattr(canli_tempo, "karma_hesapla"):
+                    row["tempo"] = canli_tempo.karma_hesapla(row, engine)
+                else:
+                    row["tempo"] = canli_tempo.tahmin_hesapla(row, engine)
             except Exception as e:
                 row["tempo_hata"] = str(e)[:80]
+        # GOL BASKISI (tur 44) — slug'siz satirlar da puan ALIR
+        if baski_motoru:
+            try:
+                row["baski"] = baski_motoru.baski_puani(
+                    row, row.get("tempo"), mac_id=row.get("id"))
+                if row.get("tempo"):
+                    baski_motoru.goruntu_kaydet(row.get("id"), row["tempo"])
+            except Exception as e:
+                row["baski_hata"] = str(e)[:80]
         return row
     try:
         st = live.mac_istatistigi(m["id"], m["slug"])
@@ -336,6 +360,16 @@ def _satir_hesapla(m):
                 row["tempo"] = canli_tempo.tempo_hesapla(row)
         except Exception as e:
             row["tempo_hata"] = str(e)[:80]
+    # GOL BASKISI (tur 44): 0-100 puan + seviye + guven
+    if baski_motoru:
+        try:
+            row["baski"] = baski_motoru.baski_puani(row, row.get("tempo"), mac_id=row.get("id"))
+            # anlik goruntu kaydet (ivme olcumu icin)
+            if row.get("tempo"):
+                baski_motoru.goruntu_kaydet(row.get("id"), row["tempo"])
+        except Exception as e:
+            row["baski_hata"] = str(e)[:80]
+
     # ONEMLI: tempo hesaplanamasa bile MAC LISTEDE KALIR.
     # Onceden `return row if row.get("tempo") else None` vardi -> tempo
     # uretmeyen her mac sessizce siliniyordu.
@@ -516,7 +550,22 @@ def _canli_tara_govde(maks=None):
     with ThreadPoolExecutor(max_workers=min(24, max(4, len(islenecek)))) as ex:
         sonuc = list(ex.map(_satir_hesapla, islenecek))
     rows = [r for r in sonuc if r]
-    rows.sort(key=lambda x: -(x.get("tempo") or {}).get("p_gol", 0))
+    # GOL BASKISINA GORE SIRALA (tur 44): once olcumlu, sonra tahmin;
+    # her grup kendi icinde puana gore yuksekten dusuge.
+    if baski_motoru:
+        try:
+            rows = baski_motoru.sirala(rows)
+        except Exception:
+            rows.sort(key=lambda x: -(x.get("tempo") or {}).get("p_gol", 0))
+        try:
+            # sinyal ac/kapat + basari kaydi
+            _olaylar = baski_motoru.sinyal_isle(rows)
+            if _olaylar:
+                _takip_durum["baski_olay"] = len(_olaylar)
+        except Exception as e:
+            _takip_durum["baski_hata"] = str(e)[:80]
+    else:
+        rows.sort(key=lambda x: -(x.get("tempo") or {}).get("p_gol", 0))
     return rows, len(oynayan)
 
 
@@ -622,6 +671,10 @@ class Handler(BaseHTTPRequestHandler):
             if u.path in ("/dogrulama", "/dogrulama.html", "/rapor"):
                 self._asset("dogrulama.html", "no-store")
                 return
+            # GOL BASKISI SAYFASI (tur 44)
+            if u.path in ("/baski", "/baski.html"):
+                self._asset("baski.html", "no-store")
+                return
             if u.path == "/manifest.json":
                 self._asset("manifest.json")
                 return
@@ -692,6 +745,44 @@ class Handler(BaseHTTPRequestHandler):
                     sayac=bilgi,
                     simdi=time.time(),
                 ))
+                return
+            if u.path == "/api/baski":
+                # GOL BASKISI: siralanmis liste + ozet + sinyaller (tur 44)
+                tam, oyn_sayi = canli_tara()
+                # filtre: ?grup=olcum|tahmin|hepsi  ?limit=N  ?yari=1|2
+                grup = g("grup", "hepsi")
+                if grup == "olcum":
+                    tam = [r for r in tam if (r.get("baski") or {}).get("olcum_var")]
+                elif grup == "tahmin":
+                    tam = [r for r in tam if not (r.get("baski") or {}).get("olcum_var")]
+                yari = g("yari", "")
+                if yari in ("1", "2"):
+                    tam = [r for r in tam if str((r.get("baski") or {}).get("yari")) == yari]
+                try:
+                    limit = max(1, min(500, int(g("limit", "500"))))
+                except Exception:
+                    limit = 500
+                liste = tam[:limit]
+                out = {
+                    "items": liste,
+                    "sayi": len(liste),
+                    "taranan": oyn_sayi,
+                    "ozet": (baski_motoru.ozet(tam) if baski_motoru else {}),
+                    "sinyaller": (baski_motoru.acik_sinyaller() if baski_motoru else []),
+                    "guncelleme": time.strftime("%H:%M"),
+                    "uyari": ("Gol baskısı puanı ile gerçek gol olasılığı AYRI "
+                              "hesaplanır. Puan 'şu anki baskı yoğunluğu', "
+                              "olasılık 'kalan maçta gol' demektir."),
+                }
+                self._json(out)
+                return
+            if u.path == "/api/basari":
+                # SINYAL BASARI TAKIBI (tur 44)
+                self._json({
+                    "ozet": (baski_motoru.basari_ozet() if baski_motoru else {}),
+                    "gecmis": (baski_motoru.sinyal_gecmisi(60) if baski_motoru else []),
+                    "acik": (baski_motoru.acik_sinyaller() if baski_motoru else []),
+                })
                 return
             if u.path == "/api/hizli-teshis":
                 # HER ADIMI AYRI OLCER: Render aginda nerede donuyoruz?
