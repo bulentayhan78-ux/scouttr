@@ -1,0 +1,75 @@
+# ============================================================
+#  ScoutTR - otomatik yayin
+#  GitHub'a push gelince Render'a haber verir.
+#  Amac: gonder.sh calistirmadan da site guncellensin.
+#
+#  GEREKLI AYAR (tek sefer, 2 dakika):
+#    1. Render > scouttr > Settings > Deploy Hook -> "Create Deploy Hook"
+#       Cikan URL'yi kopyala (https://api.render.com/deploy/srv-...?key=...)
+#    2. GitHub > repo > Settings > Secrets and variables > Actions
+#       -> New repository secret
+#       Name : RENDER_DEPLOY_HOOK
+#       Value: kopyaladigin URL
+#
+#  Bundan sonra: GitHub'a push = site guncellenir.
+# ============================================================
+
+name: Render'a yayinla
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  yayinla:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Kodu al
+        uses: actions/checkout@v4
+
+      - name: Python kur
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Sozdizimi kontrolu (bozuk kod canliya gitmesin)
+        run: |
+          python -m py_compile allinone.py
+          echo "allinone.py sozdizimi OK"
+
+      - name: Render'a haber ver
+        env:
+          HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
+        run: |
+          if [ -z "$HOOK" ]; then
+            echo "::error::RENDER_DEPLOY_HOOK tanimli degil."
+            echo "Render > Settings > Deploy Hook ile olustur,"
+            echo "GitHub > Settings > Secrets > Actions'a ekle."
+            exit 1
+          fi
+          echo "Render tetiklendi..."
+          kod=$(curl -s -o /tmp/r.txt -w "%{http_code}" -X POST "$HOOK")
+          echo "cevap: $kod"
+          if [ "$kod" != "200" ] && [ "$kod" != "201" ]; then
+            echo "::error::Render tetiklenemedi (HTTP $kod)"
+            cat /tmp/r.txt | head -5
+            exit 1
+          fi
+          echo "Render yayina basladi."
+
+      - name: Yayini dogrula
+        run: |
+          echo "Render'in derlemesi bekleniyor..."
+          sleep 90
+          SW="$(grep -o 'scouttr-v[0-9]*' static/sw.js | head -1)"
+          echo "beklenen surum: $SW"
+          for i in $(seq 1 12); do
+            cevap=$(curl -s --max-time 60 "https://scouttr.onrender.com/health" || true)
+            if echo "$cevap" | grep -q "\"surum\": \"${SW#scouttr-}\""; then
+              echo "BASARILI - site $SW calisiyor"
+              exit 0
+            fi
+            echo "  [$i] henuz degil"
+            sleep 20
+          done
+          echo "::warning::Site 5 dakika icinde yeni surume gecmedi (uyku/hazir olmayabilir)"
