@@ -19,6 +19,9 @@ name: Render'a yayinla
 on:
   push:
     branches: [main]
+  # Manuel tetikleme: GitHub > Actions > "Render'a yayinla" > Run workflow
+  # Test icin de kullanilir (yeni commit gerekmez).
+  workflow_dispatch:
 
 jobs:
   yayinla:
