@@ -25,6 +25,9 @@ def collect():
     bp = os.path.join(STATIC, "baski.html")
     if os.path.exists(bp):
         out["baski.html"] = b64(bp)
+    pp = os.path.join(STATIC, "piyasa.html")
+    if os.path.exists(pp):
+        out["piyasa.html"] = b64(pp)
     out["manifest.json"] = b64(os.path.join(STATIC, "manifest.json"))
     out["sw.js"] = b64(os.path.join(STATIC, "sw.js"))
     ic = os.path.join(STATIC, "icons")
@@ -94,6 +97,12 @@ try:
 except Exception:
     baski_motoru = None
 
+# PIYASA MOTORU (tur 46): mac oncesi ilk yari gol + 2.5 ust
+try:
+    import piyasa as piyasa_motoru
+except Exception:
+    piyasa_motoru = None
+
 
 # ============================================================ GOMULU VARLIKLAR
 _EMBEDDED = __EMBEDDED__
@@ -116,7 +125,7 @@ def _modul_durumu():
     import importlib
     out = {}
     for ad in ("engine", "squads", "live", "canli_tempo", "mackolik",
-               "sahadan", "baski", "banko", "dogrulama",
+               "sahadan", "baski", "piyasa", "banko", "dogrulama",
                "apifootball", "push", "telegram_bot"):
         try:
             importlib.import_module(ad)
@@ -675,6 +684,10 @@ class Handler(BaseHTTPRequestHandler):
             if u.path in ("/baski", "/baski.html"):
                 self._asset("baski.html", "no-store")
                 return
+            # PIYASA SAYFASI (tur 46): ilk yari gol + 2.5 ust
+            if u.path in ("/piyasa", "/piyasa.html"):
+                self._asset("piyasa.html", "no-store")
+                return
             if u.path == "/manifest.json":
                 self._asset("manifest.json")
                 return
@@ -745,6 +758,75 @@ class Handler(BaseHTTPRequestHandler):
                     sayac=bilgi,
                     simdi=time.time(),
                 ))
+                return
+            if u.path == "/api/piyasa":
+                # MAC ONCESI: ilk yari gol + 2.5 ust (tur 46)
+                # ?gun=bugun|yarin|hafta  ?limit=N  ?min=55
+                if not piyasa_motoru:
+                    self._json({"items": [], "hata": "piyasa modulu yok"})
+                    return
+                try:
+                    limit = max(1, min(400, int(g("limit", "150"))))
+                except Exception:
+                    limit = 150
+                try:
+                    min_p = float(g("min", "0"))
+                except Exception:
+                    min_p = 0.0
+                _d = get_data()
+                _fx = engine.fixtures_for(None)
+                out_items = []
+                for _f in _fx:
+                    # YALNIZCA BASLAMAMIS maclar: piyasa mac oncesi anlamlidir
+                    st = (_f.get("state") or "").lower()
+                    if st in ("in", "post"):
+                        continue
+                    try:
+                        _a = engine.analyze_fixture(_f, _d)
+                    except Exception:
+                        continue
+                    if not _a:
+                        continue
+                    try:
+                        _p = piyasa_motoru.piyasa_hesapla(_f, _a)
+                    except Exception:
+                        continue
+                    if not _p:
+                        continue
+                    _p["id"] = _f.get("id") or ("%s|%s|%s" % (
+                        _f.get("div"), _f.get("home"), _f.get("away")))
+                    _p["home_logo"] = _f.get("home_logo") or ""
+                    _p["away_logo"] = _f.get("away_logo") or ""
+                    if max(_p["iy_gol"], _p["ust25"]) >= min_p:
+                        out_items.append(_p)
+                # ayni takim+lig ikilemesini at
+                _gor = set()
+                _temiz = []
+                for _p in out_items:
+                    _k = (_p.get("div"), _p.get("home"), _p.get("away"))
+                    if _k in _gor:
+                        continue
+                    _gor.add(_k)
+                    _temiz.append(_p)
+
+                def _say(p, alan):
+                    return p.get(alan) or 0.0
+
+                iy_sirali = sorted(_temiz, key=lambda p: -_say(p, "iy_gol"))
+                u_sirali = sorted(_temiz, key=lambda p: -_say(p, "ust25"))
+                self._json({
+                    "iy": iy_sirali[:limit],
+                    "ust": u_sirali[:limit],
+                    "sayi": len(_temiz),
+                    "guncelleme": time.strftime("%H:%M"),
+                    "esikler": {
+                        "iy": [[80, "Çok güçlü"], [68, "Güçlü"], [56, "İyi"], [44, "Orta"], [0, "Düşük"]],
+                        "ust": [[72, "Çok güçlü"], [62, "Güçlü"], [53, "İyi"], [44, "Orta"], [0, "Düşük"]],
+                    },
+                    "uyari": ("Yalnızca BAŞLAMAMIŞ maçlar. 2.5 Üst %57,7 isabet "
+                              "9.308 maçtan ölçüldü; ilk yarı golleri toplam "
+                              "gollerin %44,1'i."),
+                })
                 return
             if u.path == "/api/baski":
                 # GOL BASKISI: siralanmis liste + ozet + sinyaller (tur 44)
